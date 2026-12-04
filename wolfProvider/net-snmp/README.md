@@ -1,9 +1,8 @@
-This patch adds testing support for net-snmp with FIPS wolfprovider.
-To use this patch make sure to configure net-snmp with `--enable-wolfprov-fips`.
-This will enable FIPS compatible algos for operations in net-snmp.
-
-`net-snmp-v5.8-wolfprov-fips.patch` is the FIPS patch for net-snmp `v5.8`.
-Configure with `--enable-wolfprov-fips`.
+`net-snmp-v5.9.3-wolfprov-fips.patch` and `net-snmp-v5.8-wolfprov-fips.patch`
+are the FIPS patches for net-snmp `v5.9.3` and `v5.8`. They change
+`configure.d/` and not the generated `configure`, so run `autoreconf -ivf`
+after applying one, then configure with `--enable-wolfprov-fips`. Both
+make the same changes; the `scapi.c` build fix is only needed in `v5.8`.
 
 - `--enable-wolfprov-fips` turns off MD5 authentication and DES privacy at
   compile time, the same as `--disable-md5 --disable-des`, so the build
@@ -44,6 +43,15 @@ Results with wolfProvider 1.2.2, replace-default:
 | `v5.8` | FIPS v7, OpenSSL 3.5.5 | 318 | 24 |
 | `v5.8` | FIPS v5.2.4, OpenSSL 3.0.22 | 279 | 17 |
 | `v5.8` | non-FIPS, OpenSSL 3.0.22 | 323 | 28 |
+| `v5.9.3` | FIPS v7, OpenSSL 3.5.5 | 326 | 26 |
+| `v5.9.3` | FIPS v5.2.4, OpenSSL 3.0.22 | 287 | 19 |
+| `v5.9.3` | non-FIPS, OpenSSL 3.0.22 | 331 | 30 |
+
+Before this change the `v5.9.3` patch kept MD5 and DES in the build and ran
+SHA-1 where MD5 was asked for and AES-CBC where DES or AES-CFB was asked
+for. That passed on FIPS v5 but is not SNMPv3 as other implementations
+speak it, and `snmpd` still linked `DES_cbc_encrypt`, `DES_key_sched` and
+`DES_ncbc_encrypt`.
 
 `RUNFULLTESTS` in v5.8 has no `-e` option. Run `make test` without
 `TESTOPTS="-e agentxperl"`, or the runner prints its usage text, runs
