@@ -52,7 +52,7 @@ cd qt5
 
 3. Apply patch to Qt5
 ```
-wget https://raw.githubusercontent.com/wolfSSL/osp/master/qt/wolfssl-qt-5159.patch
+wget https://raw.githubusercontent.com/wolfSSL/osp/master/qt/qt5/wolfssl-qt-5159.patch
 cd qtbase
 git apply -v ../wolfssl-qt-5159.patch
 ```
@@ -65,7 +65,7 @@ git apply -v ../wolfssl-qt-5159.patch
    4-2. Download patch and get unit test program
    ```
    cd /path/to/qt5
-   wget https://raw.githubusercontent.com/wolfSSL/osp/master/qt/wolfssl-qt-5159-unit-test.patch
+   wget https://raw.githubusercontent.com/wolfSSL/osp/master/qt/qt5/wolfssl-qt-5159-unit-test.patch
    ```
    4-3. Apply patch
    ```
@@ -76,11 +76,11 @@ git apply -v ../wolfssl-qt-5159.patch
    This step is needed to avoid certificate-expiration issues during unit testing.
    ```
    copy ca-cert.pem, client-cert.pem and server-cert.pem files from \
-        /path/to/wolfssl/certs/ to /path/to/osp/qt/qssl_wolf/certs folder
+        /path/to/wolfssl/certs/ to /path/to/osp/qt/qt5/qssl_wolf/certs folder
    ```
    4-5. Copy unit test folder and certificate files
    ```
-   copy /path/to/osp-repo/qt/qssl_wolf folder to /path/to/qt5/qtbase/tests/auto/network/ssl
+   copy /path/to/osp-repo/qt/qt5/qssl_wolf folder to /path/to/qt5/qtbase/tests/auto/network/ssl
    copy crt, key and pem files from /path/to/qt5/qtbase/tests/auto/network/ssl/qsslsocket/certs to \
         /path/to/qt5/qtbase/tests/auto/network/ssl/qssl_wolf/certs folder
    ```

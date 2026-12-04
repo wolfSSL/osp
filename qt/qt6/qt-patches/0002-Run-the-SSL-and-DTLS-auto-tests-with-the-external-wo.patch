@@ -1,0 +1,846 @@
+From 0e800f093c20d6a3839d19578bb31786f9c15f5c Mon Sep 17 00:00:00 2001
+From: miyazakh <hide@wolfssl.com>
+Date: Fri, 4 Dec 2026 01:00:52 +0000
+Subject: [PATCH] Run the SSL and DTLS auto-tests with the external wolfSSL
+ backend
+
+Test-only. Adjusts the expectations where the wolfSSL backend differs
+from OpenSSL and skips what wolfSSL's build rules out.
+---
+ tests/auto/network/ssl/qdtls/tst_qdtls.cpp    |  22 +-
+ .../qsslcertificate/tst_qsslcertificate.cpp   |  22 +-
+ .../tst_qssldiffiehellmanparameters.cpp       |   4 +-
+ .../tst_qsslellipticcurve.cpp                 |   6 +-
+ .../auto/network/ssl/qsslkey/tst_qsslkey.cpp  |  10 +
+ .../network/ssl/qsslserver/tst_qsslserver.cpp |  41 ++-
+ .../network/ssl/qsslsocket/tst_qsslsocket.cpp | 238 +++++++++++++++---
+ 7 files changed, 288 insertions(+), 55 deletions(-)
+
+diff --git a/tests/auto/network/ssl/qdtls/tst_qdtls.cpp b/tests/auto/network/ssl/qdtls/tst_qdtls.cpp
+index 714a8f55..c9b6f3c7 100644
+--- a/tests/auto/network/ssl/qdtls/tst_qdtls.cpp
++++ b/tests/auto/network/ssl/qdtls/tst_qdtls.cpp
+@@ -527,8 +527,12 @@ void tst_QDtls::cipherPreferences()
+     // This test is based on the similar case in tst_QSslSocket. We test it for QDtls
+     // because it's possible to set ciphers and corresponding ('server preferred')
+     // options via QSslConfiguration.
+-    const QSslCipher aes128(QStringLiteral("AES128-SHA"));
+-    const QSslCipher aes256(QStringLiteral("AES256-SHA"));
++    // wolfSSL has no static RSA suites by default.
++    const bool wolfSsl = QSslSocket::activeBackend() == QStringLiteral("wolfssl");
++    const QSslCipher aes128(wolfSsl ? QStringLiteral("ECDHE-RSA-AES128-SHA")
++                                    : QStringLiteral("AES128-SHA"));
++    const QSslCipher aes256(wolfSsl ? QStringLiteral("ECDHE-RSA-AES256-SHA")
++                                    : QStringLiteral("AES256-SHA"));
+ 
+     auto serverConfig = defaultServerConfig;
+     const QList<QSslCipher> ciphers = serverConfig.ciphers();
+@@ -581,8 +585,12 @@ void tst_QDtls::protocolVersionMatching_data()
+     //OPENSSL_VERSION_NUMBER :
+     //(OPENSSL_VERSION_MAJOR<<28) | (OPENSSL_VERSION_MINOR<<20) | (OPENSSL_VERSION_PATCH<<4)
+     const long ossl311 = 0x30100010;
++    /* The wolfSSL backend offers DTLS 1.2 only, and its version numbers
++     * are not OpenSSL's. */
++    const bool withDtls10 = QSslSocket::activeBackend() != QStringLiteral("wolfssl")
++            && QSslSocket::sslLibraryVersionNumber() < ossl311;
+ 
+-    if (QSslSocket::sslLibraryVersionNumber() < ossl311) {
++    if (withDtls10) {
+ #if QT_DEPRECATED_SINCE(6, 3)
+ QT_WARNING_PUSH QT_WARNING_DISABLE_DEPRECATED
+         QTest::addRow("DtlsV1_0 <-> DtlsV1_0") << QSsl::DtlsV1_0 << QSsl::DtlsV1_0 << true;
+@@ -598,7 +606,7 @@ QT_WARNING_POP
+     QTest::addRow("DtlsV1_2 <-> DtlsV1_2OrLater") << QSsl::DtlsV1_2 << QSsl::DtlsV1_2OrLater << true;
+     QTest::addRow("DtlsV1_2OrLater <-> DtlsV1_2OrLater") << QSsl::DtlsV1_2OrLater << QSsl::DtlsV1_2OrLater << true;
+ 
+-    if (QSslSocket::sslLibraryVersionNumber() < ossl311) {
++    if (withDtls10) {
+ #if QT_DEPRECATED_SINCE(6, 3)
+ QT_WARNING_PUSH QT_WARNING_DISABLE_DEPRECATED
+         QTest::addRow("DtlsV1_0 <-> DtlsV1_2") << QSsl::DtlsV1_0 << QSsl::DtlsV1_2 << false;
+@@ -890,7 +898,11 @@ void tst_QDtls::verifyClientCertificate_data()
+         QTest::newRow("valid-server-cert : AutoVerifyPeer") << QSslSocket::AutoVerifyPeer << chain << key << true;
+         QTest::newRow("valid-server-cert : QueryPeer") << QSslSocket::QueryPeer << chain << key << true;
+         QTest::newRow("valid-server-cert : VerifyNone") << QSslSocket::VerifyNone << chain << key << true;
+-        QTest::newRow("valid-server-cert : VerifyPeer") << QSslSocket::VerifyPeer << chain << key << false;
++        /* wolfSSL ignores the obsolete Netscape Cert Type extension ("SSL
++         * Server" only), which makes OpenSSL refuse this as a client
++         * certificate. */
++        const bool wolfSsl = QSslSocket::activeBackend() == QStringLiteral("wolfssl");
++        QTest::newRow("valid-server-cert : VerifyPeer") << QSslSocket::VerifyPeer << chain << key << wolfSsl;
+     }
+     {
+         // Valid certificate, correct usage (client certificate):
+diff --git a/tests/auto/network/ssl/qsslcertificate/tst_qsslcertificate.cpp b/tests/auto/network/ssl/qsslcertificate/tst_qsslcertificate.cpp
+index f53fe246..19ef3730 100644
+--- a/tests/auto/network/ssl/qsslcertificate/tst_qsslcertificate.cpp
++++ b/tests/auto/network/ssl/qsslcertificate/tst_qsslcertificate.cpp
+@@ -113,6 +113,7 @@ private:
+         OpenSSL,
+         Schannel,
+         SecureTransport,
++        WolfSSL,
+         CertOnly,
+         Unknown,
+     };
+@@ -127,6 +128,8 @@ private:
+                 return TLSBackend::Schannel;
+             if (active == "securetransport")
+                 return TLSBackend::SecureTransport;
++            if (active == "wolfssl")
++                return TLSBackend::WolfSSL;
+             if (active == "cert-only")
+                 return TLSBackend::CertOnly;
+             return TLSBackend::Unknown;
+@@ -1109,8 +1112,10 @@ void tst_QSslCertificate::subjectAndIssuerAttributes()
+ 
+ void tst_QSslCertificate::verify()
+ {
+-    if (currentBackend() != TLSBackend::OpenSSL)
+-        QSKIP("Only implemented for OpenSSL");
++    if (currentBackend() != TLSBackend::OpenSSL
++        && currentBackend() != TLSBackend::WolfSSL) {
++        QSKIP("Only implemented for OpenSSL and wolfSSL");
++    }
+ 
+     QList<QSslError> errors;
+     QList<QSslCertificate> toVerify;
+@@ -1142,7 +1147,14 @@ void tst_QSslCertificate::verify()
+     toVerify = QSslCertificate::fromPath(testDataDir + "verify-certs/test-ocsp-good-cert.pem", QSsl::Pem, QSslCertificate::PatternSyntax::FixedString);
+ 
+     errors = QSslCertificate::verify(toVerify);
+-    VERIFY_VERBOSE(errors.size() == 0);
++    if (currentBackend() == TLSBackend::WolfSSL) {
++        /* The certificate has keyCertSign without the cA basic constraint,
++         * which wolfSSL rejects as RFC 5280 (4.2.1.9) requires. */
++        VERIFY_VERBOSE(errors.size() == 1);
++        VERIFY_VERBOSE(errors[0].error() == QSslError::InvalidPurpose);
++    } else {
++        VERIFY_VERBOSE(errors.size() == 0);
++    }
+     errors.clear();
+ 
+     // Test a blacklisted certificate
+@@ -1461,8 +1473,10 @@ void tst_QSslCertificate::pkcs12()
+     QSslCertificate cert;
+     QList<QSslCertificate> caCerts;
+ 
+-    if (currentBackend() != TLSBackend::OpenSSL)
++    if (currentBackend() != TLSBackend::OpenSSL
++        && currentBackend() != TLSBackend::WolfSSL) {
+         QEXPECT_FAIL("", "pkcs12 imports are not available with the current TLS backend", Abort); // TODO?
++    }
+ 
+     ok = QSslCertificate::importPkcs12(&f, &key, &cert, &caCerts);
+     QVERIFY(ok);
+diff --git a/tests/auto/network/ssl/qssldiffiehellmanparameters/tst_qssldiffiehellmanparameters.cpp b/tests/auto/network/ssl/qssldiffiehellmanparameters/tst_qssldiffiehellmanparameters.cpp
+index 5296749a..46406c87 100644
+--- a/tests/auto/network/ssl/qssldiffiehellmanparameters/tst_qssldiffiehellmanparameters.cpp
++++ b/tests/auto/network/ssl/qssldiffiehellmanparameters/tst_qssldiffiehellmanparameters.cpp
+@@ -37,8 +37,10 @@ private Q_SLOTS:
+ 
+ void tst_QSslDiffieHellmanParameters::initTestCase()
+ {
+-    if (QSslSocket::activeBackend() != QStringLiteral("openssl"))
++    if (!QSslSocket::implementedClasses().contains(
++                QSsl::ImplementedClass::DiffieHellman)) {
+         QSKIP("The active TLS backend does not support QSslDiffieHellmanParameters");
++    }
+ }
+ 
+ void tst_QSslDiffieHellmanParameters::constructionEmpty()
+diff --git a/tests/auto/network/ssl/qsslellipticcurve/tst_qsslellipticcurve.cpp b/tests/auto/network/ssl/qsslellipticcurve/tst_qsslellipticcurve.cpp
+index 96ef7e98..c53cf3cf 100644
+--- a/tests/auto/network/ssl/qsslellipticcurve/tst_qsslellipticcurve.cpp
++++ b/tests/auto/network/ssl/qsslellipticcurve/tst_qsslellipticcurve.cpp
+@@ -32,10 +32,10 @@ private Q_SLOTS:
+ 
+ void tst_QSslEllipticCurve::initTestCase()
+ {
+-    // At the moment only OpenSSL backend properly supports
+-    // QSslEllipticCurve.
+-    if (QSslSocket::activeBackend() != QStringLiteral("openssl"))
++    if (!QSslSocket::implementedClasses().contains(
++                QSsl::ImplementedClass::EllipticCurve)) {
+         QSKIP("The active TLS backend does not support QSslEllipticCurve");
++    }
+ }
+ 
+ void tst_QSslEllipticCurve::constExpr()
+diff --git a/tests/auto/network/ssl/qsslkey/tst_qsslkey.cpp b/tests/auto/network/ssl/qsslkey/tst_qsslkey.cpp
+index 13677a25..afd58718 100644
+--- a/tests/auto/network/ssl/qsslkey/tst_qsslkey.cpp
++++ b/tests/auto/network/ssl/qsslkey/tst_qsslkey.cpp
+@@ -99,6 +99,7 @@ private:
+     bool isOpenSslResolved = false;
+     bool isSecureTransport = false;
+     bool isSchannel = false;
++    bool isWolfSsl = false;
+ };
+ 
+ tst_QSslKey::tst_QSslKey()
+@@ -142,6 +143,7 @@ tst_QSslKey::tst_QSslKey()
+ 
+     if (!isOpenSsl && !isSecureTransport)
+         isSchannel = backendName == QStringLiteral("schannel");
++    isWolfSsl = backendName == QStringLiteral("wolfssl");
+ #else
+     unsupportedCurves = {}; // not unsued anymore.
+ #endif
+@@ -167,6 +169,14 @@ bool tst_QSslKey::algorithmsSupported(const QString &fileName) const
+         return !(fileName.contains(QRegularExpression("-aes\\d\\d\\d-")) || fileName.contains("pkcs8-pkcs12"));
+     }
+ 
++    if (isWolfSsl) {
++        /* wolfCrypt has no 2-key 3DES, RC2-128 or RC4 PKCS#12 PBE. */
++        const auto name = fileName.toLower();
++        return !name.contains("pkcs12-pbe-sha1-2des")
++                && !name.contains("pkcs12-pbe-sha1-rc2-128")
++                && !name.contains("pkcs12-pbe-sha1-rc4-");
++    }
++
+     if (!isOpenSsl || QSslSocket::sslLibraryVersionNumber() >> 28 < 3)
+         return true;
+ 
+diff --git a/tests/auto/network/ssl/qsslserver/tst_qsslserver.cpp b/tests/auto/network/ssl/qsslserver/tst_qsslserver.cpp
+index 1dc60883..cd123464 100644
+--- a/tests/auto/network/ssl/qsslserver/tst_qsslserver.cpp
++++ b/tests/auto/network/ssl/qsslserver/tst_qsslserver.cpp
+@@ -1,6 +1,12 @@
+ // Copyright (C) 2022 The Qt Company Ltd.
+ // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR GPL-3.0-only
+ 
++/* The wolfSSL backend is built outside Qt (osp qt/qt6), so this Qt has no
++ * wolfssl feature. These tests run against it. */
++#ifndef QT_FEATURE_wolfssl
++#define QT_FEATURE_wolfssl 1
++#endif
++
+ #include <QTest>
+ #include <QDebug>
+ #include <QSignalSpy>
+@@ -23,6 +29,8 @@ private slots:
+     void testSelfSignedCertificateRejectedByClient();
+ #if QT_CONFIG(openssl)
+     void testHandshakeInterruptedOnError();
++#endif
++#if QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+     void testPreSharedKeyAuthenticationRequired();
+ #endif
+     void plaintextClient();
+@@ -32,6 +40,7 @@ private slots:
+ private:
+     QString testDataDir;
+     bool isTestingOpenSsl = false;
++    bool isTestingWolfSsl = false;
+     QSslConfiguration selfSignedClientQSslConfiguration();
+     QSslConfiguration selfSignedServerQSslConfiguration();
+     QSslConfiguration createQSslConfiguration(QString keyFileName, QString certificateFileName);
+@@ -84,6 +93,8 @@ void tst_QSslServer::initTestCase()
+     const auto &tlsBackends = QSslSocket::availableBackends();
+     if (tlsBackends.contains(openSslBackend)) {
+         isTestingOpenSsl = true;
++    } else if (tlsBackends.contains(QStringLiteral("wolfssl"))) {
++        isTestingWolfSsl = true;
+     }
+ }
+ 
+@@ -164,8 +175,9 @@ void tst_QSslServer::testOneSuccessfulConnection()
+                                   server.server.serverPort());
+ 
+     // Type of certificate error to expect
+-    const auto certificateError =
+-            isTestingOpenSsl ? QSslError::SelfSignedCertificate : QSslError::CertificateUntrusted;
++    const auto certificateError = isTestingOpenSsl || isTestingWolfSsl
++            ? QSslError::SelfSignedCertificate
++            : QSslError::CertificateUntrusted;
+     // Expected errors
+     connect(&client, &QSslSocket::sslErrors,
+             [&certificateError, &client](const QList<QSslError> &errors) {
+@@ -242,8 +254,9 @@ void tst_QSslServer::testSelfSignedCertificateRejectedByServer()
+     QCOMPARE(server.startedEncryptionHandshakeSpy.size(), 1);
+ 
+     // Type of certificate error to expect
+-    const auto certificateError =
+-            isTestingOpenSsl ? QSslError::SelfSignedCertificate : QSslError::CertificateUntrusted;
++    const auto certificateError = isTestingOpenSsl || isTestingWolfSsl
++            ? QSslError::SelfSignedCertificate
++            : QSslError::CertificateUntrusted;
+ 
+     // Check the sslErrorsSpy
+     const auto sslErrorsSpyErrors =
+@@ -383,15 +396,27 @@ void tst_QSslServer::testHandshakeInterruptedOnError()
+     QCOMPARE(server.startedEncryptionHandshakeSpy.size(), 1);
+ }
+ 
++#endif // QT_CONFIG(openssl)
++
++#if QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
++
+ void tst_QSslServer::testPreSharedKeyAuthenticationRequired()
+ {
+-    if (!isTestingOpenSsl)
+-        QSKIP("This test requires OpenSSL as the active TLS backend");
++    if (!isTestingOpenSsl && !isTestingWolfSsl)
++        QSKIP("This test requires OpenSSL or wolfSSL");
++
++    /* wolfSSL has no static PSK suites by default; use one with an
++     * ephemeral ECDH key exchange, which does not authenticate the server
++     * either. */
++    const QSslCipher pskCipher(
++            isTestingWolfSsl ? QStringLiteral("ECDHE-PSK-AES128-CBC-SHA256")
++                             : QStringLiteral("PSK-AES256-CBC-SHA"));
++    QVERIFY(!pskCipher.isNull());
+ 
+     auto serverConfiguration = QSslConfiguration::defaultConfiguration();
+     serverConfiguration.setPeerVerifyMode(QSslSocket::VerifyPeer);
+     serverConfiguration.setProtocol(QSsl::TlsV1_2);
+-    serverConfiguration.setCiphers({ QSslCipher("PSK-AES256-CBC-SHA") });
++    serverConfiguration.setCiphers({ pskCipher });
+     serverConfiguration.setPreSharedKeyIdentityHint("Server Y");
+     SslServerSpy server(serverConfiguration);
+     connect(&server.server, &QSslServer::preSharedKeyAuthenticationRequired,
+@@ -405,7 +430,7 @@ void tst_QSslServer::testPreSharedKeyAuthenticationRequired()
+     auto clientConfiguration = QSslConfiguration::defaultConfiguration();
+     clientConfiguration.setPeerVerifyMode(QSslSocket::VerifyNone);
+     clientConfiguration.setProtocol(QSsl::TlsV1_2);
+-    clientConfiguration.setCiphers({ QSslCipher("PSK-AES256-CBC-SHA") });
++    clientConfiguration.setCiphers({ pskCipher });
+     client.setSslConfiguration(clientConfiguration);
+     connect(&client, &QSslSocket::preSharedKeyAuthenticationRequired,
+             [](QSslPreSharedKeyAuthenticator *authenticator) {
+diff --git a/tests/auto/network/ssl/qsslsocket/tst_qsslsocket.cpp b/tests/auto/network/ssl/qsslsocket/tst_qsslsocket.cpp
+index 73e87d27..1228ce6a 100644
+--- a/tests/auto/network/ssl/qsslsocket/tst_qsslsocket.cpp
++++ b/tests/auto/network/ssl/qsslsocket/tst_qsslsocket.cpp
+@@ -2,6 +2,12 @@
+ // Copyright (C) 2014 Governikus GmbH & Co. KG.
+ // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR GPL-3.0-only
+ 
++/* The wolfSSL backend is built outside Qt (osp qt/qt6), so this Qt has no
++ * wolfssl feature. These tests run against it. */
++#ifndef QT_FEATURE_wolfssl
++#define QT_FEATURE_wolfssl 1
++#endif
++
+ #include <QtNetwork/private/qtnetworkglobal_p.h>
+ 
+ #include <QtCore/qglobal.h>
+@@ -87,13 +93,20 @@ typedef QSharedPointer<QSslSocket> QSslSocketPtr;
+ // Use this cipher to force PSK key sharing.
+ // Also, it's a cipher w/o auth, to check that we emit the signals warning
+ // about the identity of the peer.
+-#if QT_CONFIG(openssl)
+-static const QString PSK_CIPHER_WITHOUT_AUTH = QStringLiteral("PSK-AES256-CBC-SHA");
++#if QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
++static QString pskCipherWithoutAuth()
++{
++    /* wolfSSL has no static PSK suites by default; ECDHE-PSK does not
++     * authenticate the peer either. */
++    return QSslSocket::activeBackend() == QStringLiteral("wolfssl")
++            ? QStringLiteral("ECDHE-PSK-AES128-CBC-SHA256")
++            : QStringLiteral("PSK-AES256-CBC-SHA");
++}
+ static const quint16 PSK_SERVER_PORT = 4433;
+ static const QByteArray PSK_CLIENT_PRESHAREDKEY = QByteArrayLiteral("\x1a\x2b\x3c\x4d\x5e\x6f");
+ static const QByteArray PSK_SERVER_IDENTITY_HINT = QByteArrayLiteral("QtTestServerHint");
+ static const QByteArray PSK_CLIENT_IDENTITY = QByteArrayLiteral("Client_identity");
+-#endif  // QT_CONFIG(openssl)
++#endif  // QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+ 
+ QT_BEGIN_NAMESPACE
+ void qt_ForceTlsSecurityLevel();
+@@ -122,7 +135,7 @@ public:
+ #if QT_CONFIG(ssl)
+     QSslSocketPtr newSocket();
+ 
+-#if QT_CONFIG(openssl)
++#if QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+     enum PskConnectTestType {
+         PskConnectDoNotHandlePsk,
+         PskConnectEmptyCredentials,
+@@ -133,7 +146,7 @@ public:
+         PskConnectRightCredentialsVerifyPeer,
+         PskConnectRightCredentialsDoNotVerifyPeer,
+     };
+-#endif // QT_CONFIG(openssl)
++#endif // QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+ #endif // QT_CONFIG(ssl)
+ 
+ public slots:
+@@ -213,7 +226,7 @@ private slots:
+     void verifyAndDefaultConfiguration();
+     void disconnectFromHostWhenConnecting();
+     void disconnectFromHostWhenConnected();
+-#if QT_CONFIG(openssl)
++#if QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+     void closeWhileEmittingSocketError();
+ #endif
+     void resetProxy();
+@@ -232,10 +245,10 @@ private slots:
+     void qtbug18498_peek();
+     void qtbug18498_peek2();
+     void dhServer();
+-#if QT_CONFIG(openssl)
++#if QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+     void dhServerCustomParamsNull();
+     void dhServerCustomParams();
+-#endif // QT_CONFIG(openssl)
++#endif // QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+     void ecdhServer();
+     void verifyClientCertificate_data();
+     void verifyClientCertificate();
+@@ -243,16 +256,18 @@ private slots:
+ 
+     void allowedProtocolNegotiation();
+ 
+-#if QT_CONFIG(openssl)
++#if QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+     void simplePskConnect_data();
+     void simplePskConnect();
+     void ephemeralServerKey_data();
+     void ephemeralServerKey();
+     void pskServer();
++    void pskServerTls13_data();
++    void pskServerTls13();
+     void forwardReadChannelFinished();
+     void signatureAlgorithm_data();
+     void signatureAlgorithm();
+-#endif // QT_CONFIG(openssl)
++#endif // QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+ 
+     void unsupportedProtocols_data();
+     void unsupportedProtocols();
+@@ -312,6 +327,8 @@ private:
+     bool opensslResolved = false;
+     bool isTestingSecureTransport = false;
+     bool isTestingSchannel = false;
++    bool isTestingWolfSsl = false;
++    bool isTestServerCertificateRejected = false;
+     QSslError::SslError flukeCertificateError = QSslError::CertificateUntrusted;
+     bool hasServerAlpn = false;
+ #endif // QT_CONFIG(ssl)
+@@ -337,6 +354,8 @@ public:
+             }();
+             return supported;
+         }
++        if (isTestingWolfSsl)
++            return true;
+ 
+         return false;
+     }
+@@ -345,9 +364,9 @@ public:
+ QString tst_QSslSocket::testDataDir;
+ 
+ #if QT_CONFIG(ssl)
+-#if QT_CONFIG(openssl)
++#if QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+ Q_DECLARE_METATYPE(tst_QSslSocket::PskConnectTestType)
+-#endif // QT_CONFIG(openssl)
++#endif // QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+ #endif // QT_CONFIG(ssl)
+ 
+ int tst_QSslSocket::loopLevel = 0;
+@@ -375,10 +394,10 @@ tst_QSslSocket::tst_QSslSocket()
+     qRegisterMetaType<QAbstractSocket::SocketState>("QAbstractSocket::SocketState");
+     qRegisterMetaType<QAbstractSocket::SocketError>("QAbstractSocket::SocketError");
+ 
+-#if QT_CONFIG(openssl)
++#if QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+     qRegisterMetaType<QSslPreSharedKeyAuthenticator *>();
+     qRegisterMetaType<tst_QSslSocket::PskConnectTestType>();
+-#endif // QT_CONFIG(openssl)
++#endif // QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+ 
+ #endif // QT_CONFIG(ssl)
+ }
+@@ -436,6 +455,9 @@ void tst_QSslSocket::initTestCase()
+ #endif
+     } else if (tlsBackends.contains(QTlsBackend::builtinBackendNames[QTlsBackend::nameIndexSchannel])) {
+         isTestingSchannel = true;
++    } else if (tlsBackends.contains(QStringLiteral("wolfssl"))) {
++        isTestingWolfSsl = true;
++        flukeCertificateError = QSslError::SelfSignedCertificate;
+     } else {
+         QVERIFY(tlsBackends.contains(QTlsBackend::builtinBackendNames[QTlsBackend::nameIndexSecureTransport]));
+         isTestingSecureTransport = true;
+@@ -454,6 +476,29 @@ void tst_QSslSocket::initTestCase()
+     QVERIFY(QtNetworkSettings::verifyConnection(QtNetworkSettings::httpServerName(), 443));
+     QVERIFY(QtNetworkSettings::verifyConnection(QtNetworkSettings::imapServerName(), 993));
+     QVERIFY(QtNetworkSettings::verifyConnection(QtNetworkSettings::echoServerName(), 13));
++    if (isTestingWolfSsl) {
++        /* The test server's certificate is signed with MD5, which wolfSSL
++         * verifies only when built with WOLFSSL_ALLOW_MD5_CERT_SIGS. */
++        const QList<QSslCertificate> serverCert =
++                QSslCertificate::fromPath(httpServerCertChainPath());
++        const QSslConfiguration saved =
++                QSslConfiguration::defaultConfiguration();
++        QSslConfiguration withServerCert = saved;
++        withServerCert.addCaCertificates(serverCert);
++        QSslConfiguration::setDefaultConfiguration(withServerCert);
++        const QList<QSslError> errors = QSslCertificate::verify(serverCert);
++        QSslConfiguration::setDefaultConfiguration(saved);
++        /* Only an unsupported signature algorithm means a build without
++         * MD5; any other error must still make the tests fail. */
++        const auto isMd5Error = [](const QSslError &error) {
++            return error.error()
++                    == QSslError::UnableToDecryptCertificateSignature;
++        };
++        isTestServerCertificateRejected = !errors.isEmpty()
++                && std::all_of(errors.cbegin(), errors.cend(), isMd5Error);
++        if (!errors.isEmpty() && !isTestServerCertificateRejected)
++            qWarning() << "Test server certificate:" << errors;
++    }
+ #else
+     if (!QtNetworkSettings::verifyTestNetworkSettings())
+         QSKIP("No network test server available");
+@@ -632,7 +677,8 @@ void tst_QSslSocket::backends()
+     const QString tlsBackend = QSslSocket::activeBackend();
+     QVERIFY(tlsBackend == QTlsBackend::builtinBackendNames[QTlsBackend::nameIndexOpenSSL]
+             || tlsBackend == QTlsBackend::builtinBackendNames[QTlsBackend::nameIndexSchannel]
+-            || tlsBackend == QTlsBackend::builtinBackendNames[QTlsBackend::nameIndexSecureTransport]);
++            || tlsBackend == QTlsBackend::builtinBackendNames[QTlsBackend::nameIndexSecureTransport]
++            || tlsBackend == QStringLiteral("wolfssl"));
+ 
+     const auto builtinProtocols = QSslSocket::supportedProtocols(tlsBackend);
+     QVERIFY(builtinProtocols.contains(QSsl::SecureProtocols));
+@@ -1158,6 +1204,10 @@ void tst_QSslSocket::connectToHostEncrypted()
+ {
+     if (!QSslSocket::supportsSsl())
+         return;
++    if (isTestServerCertificateRejected) {
++        QSKIP("wolfSSL is built without MD5 certificate signatures, which "
++              "the test server's certificate uses");
++    }
+ 
+     QSslSocketPtr socket = newSocket();
+ 
+@@ -1195,6 +1245,10 @@ void tst_QSslSocket::connectToHostEncryptedWithVerificationPeerName()
+ {
+     if (!QSslSocket::supportsSsl())
+         return;
++    if (isTestServerCertificateRejected) {
++        QSKIP("wolfSSL is built without MD5 certificate signatures, which "
++              "the test server's certificate uses");
++    }
+ 
+     QSslSocketPtr socket = newSocket();
+ 
+@@ -1733,6 +1787,15 @@ void tst_QSslSocket::protocolServerSide()
+         return;
+ 
+     QFETCH(QSsl::SslProtocol, serverProtocol);
++    QFETCH(QSsl::SslProtocol, clientProtocol);
++    /* A backend that lacks a protocol fails to set up the TLS context;
++     * QSslSocket::unsupportedProtocols() covers that case. */
++    const auto protocols = QSslSocket::supportedProtocols();
++    if (!protocols.contains(serverProtocol)
++        || !protocols.contains(clientProtocol)) {
++        QSKIP("The active TLS backend does not support this protocol");
++    }
++
+     SslServer server;
+     server.protocol = serverProtocol;
+     QVERIFY(server.listen());
+@@ -1743,7 +1806,6 @@ void tst_QSslSocket::protocolServerSide()
+ 
+     QSslSocket client;
+     socket = &client;
+-    QFETCH(QSsl::SslProtocol, clientProtocol);
+     socket->setProtocol(clientProtocol);
+     // upon SSL wrong version error, errorOccurred will be triggered, not sslErrors
+     connect(socket, SIGNAL(errorOccurred(QAbstractSocket::SocketError)), &loop, SLOT(quit()));
+@@ -1936,6 +1998,14 @@ void tst_QSslSocket::setLocalCertificateChain()
+     socket->connectToHostEncrypted(QHostAddress(QHostAddress::LocalHost).toString(), server.serverPort());
+     loop.exec();
+ 
++    if (isTestingWolfSsl && server.socket
++            && server.socket->error()
++                    == QAbstractSocket::SslInvalidUserDataError
++            && server.socket->privateKey().length() > 4096) {
++        /* wolfSSL's default RSA_MAX_SIZE is 4096 bits; leaf.key has 8192. */
++        QSKIP("wolfSSL is built without support for RSA keys of this size");
++    }
++
+     QList<QSslCertificate> chain = socket->peerCertificateChain();
+     if (isTestingSchannel) {
+         QEXPECT_FAIL("", "Schannel cannot send intermediate certificates not "
+@@ -1963,7 +2033,7 @@ void tst_QSslSocket::tlsConfiguration()
+     QCOMPARE(tlsConfig.sessionProtocol(), QSsl::UnknownProtocol);
+     QSslConfiguration nullConfig;
+     QVERIFY(nullConfig.isNull());
+-#if QT_CONFIG(openssl)
++#if QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+     nullConfig.setEllipticCurves(tlsConfig.ellipticCurves());
+     QCOMPARE(nullConfig.ellipticCurves(), tlsConfig.ellipticCurves());
+ #endif
+@@ -2036,13 +2106,18 @@ void tst_QSslSocket::setSslConfiguration()
+     if (!QSslSocket::supportsSsl())
+         return;
+ 
++    QFETCH(bool, works);
++    if (works && isTestServerCertificateRejected) {
++        QSKIP("wolfSSL is built without MD5 certificate signatures, which "
++              "the test server's certificate uses");
++    }
++
+     QSslSocketPtr socket = newSocket();
+     QFETCH(QSslConfiguration, configuration);
+     socket->setSslConfiguration(configuration);
+ 
+     this->socket = socket.data();
+     socket->connectToHostEncrypted(QtNetworkSettings::httpServerName(), 443);
+-    QFETCH(bool, works);
+     QFETCH_GLOBAL(bool, setProxy);
+     if (setProxy && (socket->waitForEncrypted(10000) != works))
+         QSKIP("Skipping flaky test - See QTBUG-29941");
+@@ -2895,7 +2970,7 @@ void tst_QSslSocket::disconnectFromHostWhenConnected()
+     QCOMPARE(socket->bytesToWrite(), qint64(0));
+ }
+ 
+-#if QT_CONFIG(openssl)
++#if QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+ 
+ class BrokenPskHandshake : public QTcpServer
+ {
+@@ -2926,7 +3001,7 @@ private:
+ 
+ void tst_QSslSocket::closeWhileEmittingSocketError()
+ {
+-    if (!isTestingOpenSsl)
++    if (!isTestingOpenSsl && !isTestingWolfSsl)
+         QSKIP("The active TLS backend does not support this test");
+ 
+     QFETCH_GLOBAL(bool, setProxy);
+@@ -2955,7 +3030,7 @@ void tst_QSslSocket::closeWhileEmittingSocketError()
+     QCOMPARE(socketErrorSpy.size(), 1);
+ }
+ 
+-#endif // Feature 'openssl'.
++#endif // QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+ 
+ void tst_QSslSocket::resetProxy()
+ {
+@@ -3613,11 +3688,11 @@ void tst_QSslSocket::dhServer()
+     QCOMPARE(client.state(), QAbstractSocket::ConnectedState);
+ }
+ 
+-#if QT_CONFIG(openssl)
++#if QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+ void tst_QSslSocket::dhServerCustomParamsNull()
+ {
+-    if (!isTestingOpenSsl)
+-        QSKIP("This test requires OpenSSL as the active TLS backend");
++    if (!isTestingOpenSsl && !isTestingWolfSsl)
++        QSKIP("This test requires OpenSSL or wolfSSL");
+ 
+     QFETCH_GLOBAL(bool, setProxy);
+     if (setProxy)
+@@ -3700,7 +3775,7 @@ void tst_QSslSocket::dhServerCustomParams()
+     QCOMPARE(client.state(), QAbstractSocket::ConnectedState);
+     QCOMPARE(client.sessionCipher(), cipherWithDH);
+ }
+-#endif // QT_CONFIG(openssl)
++#endif // QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+ 
+ void tst_QSslSocket::ecdhServer()
+ {
+@@ -3782,7 +3857,12 @@ void tst_QSslSocket::verifyClientCertificate_data()
+     QTest::newRow("ValidServerCert:AutoVerifyPeer") << QSslSocket::AutoVerifyPeer << serverCerts << serverKey << true;
+     QTest::newRow("ValidServerCert:QueryPeer") << QSslSocket::QueryPeer << serverCerts << serverKey << true;
+     QTest::newRow("ValidServerCert:VerifyNone") << QSslSocket::VerifyNone << serverCerts << serverKey << true;
+-    QTest::newRow("ValidServerCert:VerifyPeer") << QSslSocket::VerifyPeer << serverCerts << serverKey << false;
++    /* wolfSSL ignores the obsolete Netscape Cert Type extension ("SSL
++     * Server" only), which makes OpenSSL refuse this as a client certificate.
++     */
++    QTest::newRow("ValidServerCert:VerifyPeer")
++            << QSslSocket::VerifyPeer << serverCerts << serverKey
++            << isTestingWolfSsl;
+ 
+     // valid certificate, correct usage (client certificate)
+     QList<QSslCertificate> validCerts = QSslCertificate::fromPath(testDataDir + "certs/bogus-client.crt");
+@@ -4085,7 +4165,7 @@ void tst_QSslSocket::allowedProtocolNegotiation()
+     QCOMPARE(server.socket->sslConfiguration().nextNegotiatedProtocol(), expectedNegotiated);
+ }
+ 
+-#if QT_CONFIG(openssl)
++#if QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+ class PskProvider : public QObject
+ {
+     Q_OBJECT
+@@ -4094,6 +4174,7 @@ public:
+     bool m_server;
+     QByteArray m_identity;
+     QByteArray m_psk;
++    int m_requests = 0;
+ 
+     explicit PskProvider(QObject *parent = nullptr)
+         : QObject(parent), m_server(false)
+@@ -4113,6 +4194,7 @@ public:
+ public slots:
+     void providePsk(QSslPreSharedKeyAuthenticator *authenticator)
+     {
++        ++m_requests;
+         QVERIFY(authenticator);
+         QCOMPARE(authenticator->identityHint(), PSK_SERVER_IDENTITY_HINT);
+         if (m_server)
+@@ -4217,7 +4299,7 @@ void tst_QSslSocket::simplePskConnect()
+     bool pskCipherFound = false;
+     const QList<QSslCipher> supportedCiphers = QSslConfiguration::supportedCiphers();
+     for (const QSslCipher &cipher : supportedCiphers) {
+-        if (cipher.name() == PSK_CIPHER_WITHOUT_AUTH) {
++        if (cipher.name() == pskCipherWithoutAuth()) {
+             pskCipherFound = true;
+             break;
+         }
+@@ -4268,7 +4350,7 @@ void tst_QSslSocket::simplePskConnect()
+ 
+     // force a PSK cipher w/o auth
+     auto sslConfig = socket.sslConfiguration();
+-    sslConfig.setCiphers({QSslCipher(PSK_CIPHER_WITHOUT_AUTH)});
++    sslConfig.setCiphers({QSslCipher(pskCipherWithoutAuth())});
+     socket.setSslConfiguration(sslConfig);
+ 
+     PskProvider provider;
+@@ -4503,7 +4585,7 @@ void tst_QSslSocket::ephemeralServerKey()
+ 
+ void tst_QSslSocket::pskServer()
+ {
+-    if (!isTestingOpenSsl)
++    if (!isTestingOpenSsl && !isTestingWolfSsl)
+         QSKIP("The active TLS-backend does not have PSK support implemented.");
+ 
+     QFETCH_GLOBAL(bool, setProxy);
+@@ -4536,7 +4618,7 @@ void tst_QSslSocket::pskServer()
+ 
+     // force a PSK cipher w/o auth
+     auto sslConfig = socket.sslConfiguration();
+-    sslConfig.setCiphers({QSslCipher(PSK_CIPHER_WITHOUT_AUTH)});
++    sslConfig.setCiphers({QSslCipher(pskCipherWithoutAuth())});
+     socket.setSslConfiguration(sslConfig);
+ 
+     PskProvider provider;
+@@ -4590,6 +4672,94 @@ void tst_QSslSocket::pskServer()
+     QCOMPARE(disconnectedSpy.size(), 1);
+ }
+ 
++void tst_QSslSocket::pskServerTls13_data()
++{
++    QTest::addColumn<bool>("optIn");
++    QTest::addColumn<bool>("rightKey");
++
++    QTest::newRow("QT_USE_TLS_1_3_PSK, right key") << true << true;
++    QTest::newRow("QT_USE_TLS_1_3_PSK, wrong key") << true << false;
++    QTest::newRow("no QT_USE_TLS_1_3_PSK") << false << true;
++}
++
++void tst_QSslSocket::pskServerTls13()
++{
++    /* External PSK with TLS 1.3 on both sides. The server has no
++     * certificate, so the handshake only succeeds with the PSK. A client
++     * offers one only if QT_USE_TLS_1_3_PSK is set. */
++    if (!isTestingOpenSsl && !isTestingWolfSsl)
++        QSKIP("The active TLS-backend does not have PSK support implemented.");
++    if (!QSslSocket::isProtocolSupported(QSsl::TlsV1_3))
++        QSKIP("TLS 1.3 is not supported");
++
++    QFETCH_GLOBAL(bool, setProxy);
++    if (!QSslSocket::supportsSsl() || setProxy)
++        return;
++
++    QFETCH(bool, optIn);
++    QFETCH(bool, rightKey);
++
++    const char envName[] = "QT_USE_TLS_1_3_PSK";
++    const bool envWasSet = qEnvironmentVariableIsSet(envName);
++    const QByteArray envValue = qgetenv(envName);
++    if (optIn)
++        qputenv(envName, "1");
++    else
++        qunsetenv(envName);
++    const auto envGuard = qScopeGuard([&] {
++        if (envWasSet)
++            qputenv(envName, envValue);
++        else
++            qunsetenv(envName);
++    });
++
++    PskServer server;
++    server.protocol = QSsl::TlsV1_3;
++    server.peerVerifyMode = QSslSocket::VerifyNone;
++    server.m_pskProvider.setPreSharedKey(PSK_CLIENT_PRESHAREDKEY);
++    server.config.setPreSharedKeyIdentityHint(PSK_SERVER_IDENTITY_HINT);
++    QVERIFY(server.listen(QHostAddress::LocalHost));
++
++    QSslSocket socket;
++    socket.setProtocol(QSsl::TlsV1_3);
++    socket.setPeerVerifyMode(QSslSocket::VerifyNone);
++    int clientPskRequests = 0;
++    connect(&socket, &QSslSocket::preSharedKeyAuthenticationRequired, this,
++            [&](QSslPreSharedKeyAuthenticator *authenticator) {
++                ++clientPskRequests;
++                /* TLS 1.3 has no identity hint. */
++                QVERIFY(authenticator->identityHint().isEmpty());
++                QVERIFY(authenticator->maximumIdentityLength() > 0);
++                authenticator->setIdentity(PSK_CLIENT_IDENTITY);
++                authenticator->setPreSharedKey(
++                        rightKey ? PSK_CLIENT_PRESHAREDKEY
++                                 : PSK_CLIENT_PRESHAREDKEY.left(
++                                           PSK_CLIENT_PRESHAREDKEY.size()
++                                           - 1));
++            });
++    QSignalSpy encryptedSpy(&socket, &QSslSocket::encrypted);
++    QSignalSpy errorSpy(&socket, &QSslSocket::errorOccurred);
++
++    socket.connectToHostEncrypted(QHostAddress(QHostAddress::LocalHost)
++                                          .toString(),
++                                  server.serverPort());
++
++    const bool expectEncrypted = optIn && rightKey;
++    if (expectEncrypted) {
++        QTRY_COMPARE(encryptedSpy.size(), 1);
++        QCOMPARE(socket.sessionProtocol(), QSsl::TlsV1_3);
++        QVERIFY(server.socket);
++        QTRY_VERIFY(server.socket->isEncrypted());
++        QCOMPARE(server.socket->sessionProtocol(), QSsl::TlsV1_3);
++        QCOMPARE(server.m_pskProvider.m_requests, 1);
++    } else {
++        QTRY_VERIFY(!errorSpy.isEmpty());
++        QCOMPARE(encryptedSpy.size(), 0);
++        QCOMPARE(server.m_pskProvider.m_requests, optIn ? 1 : 0);
++    }
++    QCOMPARE(clientPskRequests, optIn ? 1 : 0);
++}
++
+ void tst_QSslSocket::signatureAlgorithm_data()
+ {
+     if (!isTestingOpenSsl)
+@@ -4743,7 +4913,7 @@ void tst_QSslSocket::forwardReadChannelFinished()
+     QVERIFY(readChannelFinishedSpy.size());
+ }
+ 
+-#endif // QT_CONFIG(openssl)
++#endif // QT_CONFIG(openssl) || QT_CONFIG(wolfssl)
+ 
+ void tst_QSslSocket::unsupportedProtocols_data()
+ {
+@@ -4822,14 +4992,14 @@ void tst_QSslSocket::oldErrorsOnSocketReuse()
+     if (setProxy)
+         return; // not relevant
+     SslServer server;
+-    if (!isTestingOpenSsl)
++    if (!isTestingOpenSsl && !isTestingWolfSsl)
+         server.protocol = Test::TlsV1_1;
+     server.m_certFile = testDataDir + "certs/fluke.cert";
+     server.m_keyFile = testDataDir + "certs/fluke.key";
+     QVERIFY(server.listen(QHostAddress::SpecialAddress::LocalHost));
+ 
+     QSslSocket socket;
+-    if (!isTestingOpenSsl)
++    if (!isTestingOpenSsl && !isTestingWolfSsl)
+         socket.setProtocol(Test::TlsV1_1);
+     QList<QSslError> errorList;
+     auto connection = connect(&socket, QOverload<const QList<QSslError> &>::of(&QSslSocket::sslErrors),
+-- 
+2.43.0
+

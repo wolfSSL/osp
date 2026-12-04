@@ -13,7 +13,7 @@ Please follow [README](../README_v5159.md).
 
 2. Apply 5.15.9 patch
 
-Get patch folder from [osp/qt/5.15.9](https::/github.com/wolfSSL/osp/qt/5.15.9/)
+Get patch folder from [osp/qt/qt5/5.15.9](https://github.com/wolfSSL/osp/tree/master/qt/qt5/5.15.9/)
 
 cp all contents in the folder to /path/to/qt5159/
 
