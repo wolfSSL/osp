@@ -13,13 +13,13 @@ Please follow [README](../README_v5159.md).
 
 2. Apply 5.15 patch to Qt 5.15.8
 ```
-wget https://raw.githubusercontent.com/wolfSSL/osp/master/qt/wolfssl-qt-515.patch
+wget https://raw.githubusercontent.com/wolfSSL/osp/master/qt/qt5/wolfssl-qt-515.patch
 cd /path/to/qt5158/qtbase
 git apply -v ../wolfssl-qt-515.patch
 ```
 3. Apply 5.15.8 patch
 
-Get patch folder from [osp/qt/5.15.8](https::/github.com/wolfSSL/osp/qt/5.15.8/)
+Get patch folder from [osp/qt/qt5/5.15.8](https://github.com/wolfSSL/osp/tree/master/qt/qt5/5.15.8/)
 
 cp all contents in the folder to /path/to/qt5158/
 
@@ -43,7 +43,7 @@ $v5158_path.sh
    ```
    cd /path/to/qt5158
 
-   cp /path/to/clone-osp-folder/5.15.8/v5158_wolf_unitest.patch ./
+   cp /path/to/clone-osp-folder/qt/qt5/5.15.8/v5158_wolf_unitest.patch ./
 
    ```
    4-3. Apply patch
@@ -56,7 +56,7 @@ $v5158_path.sh
    4-4. Copy unit test folder and certificate files
 
    ```
-   copy /path/to/osp-repo/qt/qssl_wolf folder to /path/to/qt5/qtbase/tests/auto/network/ssl
+   copy /path/to/osp-repo/qt/qt5/qssl_wolf folder to /path/to/qt5/qtbase/tests/auto/network/ssl
    copy crt, key and pem files from /path/to/qt5158/qtbase/tests/auto/network/ssl/qsslsocket/certs to \
         /path/to/qt5158/qtbase/tests/auto/network/ssl/qssl_wolf/certs folder
    ```
