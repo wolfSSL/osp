@@ -2,8 +2,7 @@
 
 Qt 6 loads its TLS implementation at run time from a `QTlsBackend` plugin in
 `plugins/tls`. This directory builds a `wolfssl` backend plugin outside Qt,
-against an installed Qt 6.12. Qt itself is not patched or rebuilt when the
-installed Qt already has the `ssl` feature (see "Which Qt").
+against an installed Qt 6.12.
 
 It provides:
 
