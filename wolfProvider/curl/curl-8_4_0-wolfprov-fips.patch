@@ -1,0 +1,1993 @@
+diff --git a/configure.ac b/configure.ac
+index 2d71c83..7f591c8 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -4547,7 +4547,7 @@ fi
+ use_curl_ntlm_core=no
+ 
+ if test "x$CURL_DISABLE_NTLM" != "x1"; then
+-  if test "x$OPENSSL_ENABLED" = "x1" -o "x$MBEDTLS_ENABLED" = "x1" \
++  if test "x$MBEDTLS_ENABLED" = "x1" \
+       -o "x$GNUTLS_ENABLED" = "x1" \
+       -o "x$SECURETRANSPORT_ENABLED" = "x1" \
+       -o "x$USE_WIN32_CRYPTO" = "x1" \
+diff --git a/lib/curl_setup.h b/lib/curl_setup.h
+index ba14972..a4d204b 100644
+--- a/lib/curl_setup.h
++++ b/lib/curl_setup.h
+@@ -660,7 +660,7 @@
+ 
+ /* Single point where USE_NTLM definition might be defined */
+ #if !defined(CURL_DISABLE_NTLM)
+-#  if defined(USE_OPENSSL) || defined(USE_MBEDTLS) ||                   \
++#  if defined(USE_MBEDTLS) ||                                           \
+   defined(USE_GNUTLS) || defined(USE_SECTRANSP) ||                      \
+   defined(USE_OS400CRYPTO) || defined(USE_WIN32_CRYPTO) ||              \
+   (defined(USE_WOLFSSL) && defined(HAVE_WOLFSSL_DES_ECB_ENCRYPT))
+diff --git a/lib/hmac.c b/lib/hmac.c
+index 4019b67..c7da490 100644
+--- a/lib/hmac.c
++++ b/lib/hmac.c
+@@ -76,7 +76,10 @@ Curl_HMAC_init(const struct HMAC_params *hashparams,
+ 
+   /* If the key is too long, replace it by its hash digest. */
+   if(keylen > hashparams->hmac_maxkeylen) {
+-    (*hashparams->hmac_hinit)(ctxt->hmac_hashctxt1);
++    if((*hashparams->hmac_hinit)(ctxt->hmac_hashctxt1)) {
++      free(ctxt);
++      return NULL;
++    }
+     (*hashparams->hmac_hupdate)(ctxt->hmac_hashctxt1, key, keylen);
+     hkey = (unsigned char *) ctxt->hmac_hashctxt2 + hashparams->hmac_ctxtsize;
+     (*hashparams->hmac_hfinal)(hkey, ctxt->hmac_hashctxt1);
+@@ -85,8 +88,16 @@ Curl_HMAC_init(const struct HMAC_params *hashparams,
+   }
+ 
+   /* Prime the two hash contexts with the modified key. */
+-  (*hashparams->hmac_hinit)(ctxt->hmac_hashctxt1);
+-  (*hashparams->hmac_hinit)(ctxt->hmac_hashctxt2);
++  if((*hashparams->hmac_hinit)(ctxt->hmac_hashctxt1)) {
++    free(ctxt);
++    return NULL;
++  }
++  if((*hashparams->hmac_hinit)(ctxt->hmac_hashctxt2)) {
++    hkey = (unsigned char *) ctxt->hmac_hashctxt2 + hashparams->hmac_ctxtsize;
++    (*hashparams->hmac_hfinal)(hkey, ctxt->hmac_hashctxt1);
++    free(ctxt);
++    return NULL;
++  }
+ 
+   for(i = 0; i < keylen; i++) {
+     b = (unsigned char)(*key ^ hmac_ipad);
+diff --git a/lib/md5.c b/lib/md5.c
+index 01415af..4577d86 100644
+--- a/lib/md5.c
++++ b/lib/md5.c
+@@ -44,10 +44,7 @@
+ #endif /* USE_MBEDTLS */
+ 
+ #ifdef USE_OPENSSL
+-  #include <openssl/opensslconf.h>
+-  #if !defined(OPENSSL_NO_MD5) && !defined(OPENSSL_NO_DEPRECATED_3_0)
+-    #define USE_OPENSSL_MD5
+-  #endif
++  #define USE_OPENSSL_MD5
+ #endif
+ 
+ #ifdef USE_WOLFSSL
+@@ -60,7 +57,7 @@
+ #if defined(USE_GNUTLS)
+ #include <nettle/md5.h>
+ #elif defined(USE_OPENSSL_MD5)
+-#include <openssl/md5.h>
++#include <openssl/evp.h>
+ #elif defined(USE_WOLFSSL_MD5)
+ #include <wolfssl/openssl/md5.h>
+ #elif defined(USE_MBEDTLS)
+@@ -106,7 +103,46 @@ static void my_md5_final(unsigned char *digest, my_md5_ctx *ctx)
+   md5_digest(ctx, 16, digest);
+ }
+ 
+-#elif defined(USE_OPENSSL_MD5) || defined(USE_WOLFSSL_MD5)
++#elif defined(USE_OPENSSL_MD5)
++
++typedef EVP_MD_CTX *my_md5_ctx;
++
++static CURLcode my_md5_init(my_md5_ctx *ctx)
++{
++  *ctx = EVP_MD_CTX_new();
++  if(!*ctx)
++    return CURLE_OUT_OF_MEMORY;
++
++  if(!EVP_DigestInit_ex(*ctx, EVP_md5(), NULL)) {
++    EVP_MD_CTX_free(*ctx);
++    *ctx = NULL;
++    return CURLE_FAILED_INIT;
++  }
++
++  return CURLE_OK;
++}
++
++static void my_md5_update(my_md5_ctx *ctx,
++                          const unsigned char *input,
++                          unsigned int len)
++{
++  if(*ctx && !EVP_DigestUpdate(*ctx, input, len)) {
++    EVP_MD_CTX_free(*ctx);
++    *ctx = NULL;
++  }
++}
++
++static void my_md5_final(unsigned char *digest, my_md5_ctx *ctx)
++{
++  /* These callbacks can not return an error: a failure gives zeros, not
++     whatever was in the caller's buffer. */
++  if(!*ctx || !EVP_DigestFinal_ex(*ctx, digest, NULL))
++    memset(digest, 0, 16);
++  EVP_MD_CTX_free(*ctx);
++  *ctx = NULL;
++}
++
++#elif defined(USE_WOLFSSL_MD5)
+ 
+ typedef MD5_CTX my_md5_ctx;
+ 
+diff --git a/lib/vauth/digest.c b/lib/vauth/digest.c
+index 12c6f7d..1b2bb5d 100644
+--- a/lib/vauth/digest.c
++++ b/lib/vauth/digest.c
+@@ -718,8 +718,10 @@ static CURLcode auth_create_digest_http_message(
+     if(!hashthis)
+       return CURLE_OUT_OF_MEMORY;
+ 
+-    hash(hashbuf, (unsigned char *) hashthis, strlen(hashthis));
++    result = hash(hashbuf, (unsigned char *) hashthis, strlen(hashthis));
+     free(hashthis);
++    if(result)
++      return result;
+     convert_to_ascii(hashbuf, (unsigned char *)userh);
+   }
+ 
+@@ -739,8 +741,10 @@ static CURLcode auth_create_digest_http_message(
+   if(!hashthis)
+     return CURLE_OUT_OF_MEMORY;
+ 
+-  hash(hashbuf, (unsigned char *) hashthis, strlen(hashthis));
++  result = hash(hashbuf, (unsigned char *) hashthis, strlen(hashthis));
+   free(hashthis);
++  if(result)
++    return result;
+   convert_to_ascii(hashbuf, ha1);
+ 
+   if(digest->algo & SESSION_ALGO) {
+@@ -749,8 +753,10 @@ static CURLcode auth_create_digest_http_message(
+     if(!tmp)
+       return CURLE_OUT_OF_MEMORY;
+ 
+-    hash(hashbuf, (unsigned char *) tmp, strlen(tmp));
++    result = hash(hashbuf, (unsigned char *) tmp, strlen(tmp));
+     free(tmp);
++    if(result)
++      return result;
+     convert_to_ascii(hashbuf, ha1);
+   }
+ 
+@@ -776,7 +782,11 @@ static CURLcode auth_create_digest_http_message(
+     char hashed[65];
+     char *hashthis2;
+ 
+-    hash(hashbuf, (const unsigned char *)"", 0);
++    result = hash(hashbuf, (const unsigned char *)"", 0);
++    if(result) {
++      free(hashthis);
++      return result;
++    }
+     convert_to_ascii(hashbuf, (unsigned char *)hashed);
+ 
+     hashthis2 = aprintf("%s:%s", hashthis, hashed);
+@@ -787,8 +797,10 @@ static CURLcode auth_create_digest_http_message(
+   if(!hashthis)
+     return CURLE_OUT_OF_MEMORY;
+ 
+-  hash(hashbuf, (unsigned char *) hashthis, strlen(hashthis));
++  result = hash(hashbuf, (unsigned char *) hashthis, strlen(hashthis));
+   free(hashthis);
++  if(result)
++    return result;
+   convert_to_ascii(hashbuf, ha2);
+ 
+   if(digest->qop) {
+@@ -802,8 +814,10 @@ static CURLcode auth_create_digest_http_message(
+   if(!hashthis)
+     return CURLE_OUT_OF_MEMORY;
+ 
+-  hash(hashbuf, (unsigned char *) hashthis, strlen(hashthis));
++  result = hash(hashbuf, (unsigned char *) hashthis, strlen(hashthis));
+   free(hashthis);
++  if(result)
++    return result;
+   convert_to_ascii(hashbuf, request_digest);
+ 
+   /* For test case 64 (snooped from a Mozilla 1.3a request)
+diff --git a/tests/data/DISABLED b/tests/data/DISABLED
+index 308d27e..00a8568 100644
+--- a/tests/data/DISABLED
++++ b/tests/data/DISABLED
+@@ -115,3 +115,13 @@
+ %if bearssl
+ 313
+ %endif
++# test 1560 requires IDN support - wolfProvider works locally in Jenkins
++# this fails even with the dependency installed
++1560
++# wolfProvider FIPS has no MD5: CRAM-MD5 authentication (HMAC-MD5)
++821
++867
++891
++905
++# wolfProvider FIPS has no MD5: POP3 APOP authentication
++864
+diff --git a/tests/data/test1001 b/tests/data/test1001
+index 4220ab6..95aad23 100644
+--- a/tests/data/test1001
++++ b/tests/data/test1001
+@@ -21,7 +21,7 @@ X-Powered-By: ASP.NET
+ 
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -43,7 +43,7 @@ X-Powered-By: ASP.NET
+ 
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -92,7 +92,7 @@ Content-Length: 0
+ 
+ GET http://%HOSTIP:%HTTPPORT/%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER", response="6af4d89c952f4dd4cc215a6878dc499d"
++Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER", response="83ea46e5e34fc3b0ae0d27ecb2ee238a10732c5d022d301e56cc3e3555da1246", algorithm=SHA-256
+ Content-Range: bytes 2-4/5
+ User-Agent: curl/%VERSION
+ Accept: */*
+diff --git a/tests/data/test1002 b/tests/data/test1002
+index 92cb5e1..b9d1c6a 100644
+--- a/tests/data/test1002
++++ b/tests/data/test1002
+@@ -20,7 +20,7 @@ X-Powered-By: ASP.NET
+ 
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -42,7 +42,7 @@ X-Powered-By: ASP.NET
+ 
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -91,7 +91,7 @@ Content-Length: 0
+ 
+ GET http://%HOSTIP:%HTTPPORT/%TESTNUMBER.upload1 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER.upload1", response="198aa9b6acb4b0c71d02a197a5e41f54"
++Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER.upload1", response="26ffd10531c838fa2933431407eef247be789c7bd77689b19f8c6a3ebeca7f44", algorithm=SHA-256
+ Content-Range: bytes 2-4/5
+ User-Agent: curl/%VERSION
+ Accept: */*
+@@ -109,7 +109,7 @@ Content-Length: 0
+ 
+ GET http://%HOSTIP:%HTTPPORT/%TESTNUMBER.upload2 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER.upload2", response="d711f0d2042786d930de635ba0d1a1d0"
++Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER.upload2", response="72ceddfd55ac255217c8ebc4643724f261c8a34561f251557fc167643a75fd87", algorithm=SHA-256
+ Content-Range: bytes 2-4/5
+ User-Agent: curl/%VERSION
+ Accept: */*
+diff --git a/tests/data/test1030 b/tests/data/test1030
+index 1421e76..2b74e73 100644
+--- a/tests/data/test1030
++++ b/tests/data/test1030
+@@ -15,7 +15,7 @@ HTTP/1.1 401 Authorization Required
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+ WWW-Authenticate: Blackmagic realm="gimme all yer s3cr3ts"
+ WWW-Authenticate: Basic realm="gimme all yer s3cr3ts"
+-WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344"
++WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344", algorithm=SHA-256
+ Content-Length: 26
+ Content-Type: text/html; charset=iso-8859-1
+ 
+@@ -39,7 +39,7 @@ HTTP/1.1 401 Authorization Required
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+ WWW-Authenticate: Blackmagic realm="gimme all yer s3cr3ts"
+ WWW-Authenticate: Basic realm="gimme all yer s3cr3ts"
+-WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344"
++WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344", algorithm=SHA-256
+ Content-Length: 26
+ Content-Type: text/html; charset=iso-8859-1
+ 
+@@ -92,7 +92,7 @@ line three
+ four is the number of lines
+ PUT /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="gimme all yer s3cr3ts", nonce="11223344", uri="/%TESTNUMBER", response="01cb59db1ddaac246b072d5f5f0716d9"
++Authorization: Digest username="testuser", realm="gimme all yer s3cr3ts", nonce="11223344", uri="/%TESTNUMBER", response="bd28d3e7696f6dd4dc3ec7378ddd0481e5fa7f2a22c26ee443ac3009217dfbe9", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Content-Length: 85
+diff --git a/tests/data/test1060 b/tests/data/test1060
+index c1ad6c6..612732b 100644
+--- a/tests/data/test1060
++++ b/tests/data/test1060
+@@ -16,7 +16,7 @@ HTTP proxy Digest auth
+ # this is returned first since we get no proxy-auth
+ <connect>
+ HTTP/1.1 407 Authorization Required to proxy me my dear
+-Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345"
++Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ Content-Length: 40000
+ X-tra-long-header: %repeat[16080 x a]%
+ 
+@@ -843,7 +843,7 @@ Server: no
+ 
+ <datacheck>
+ HTTP/1.1 407 Authorization Required to proxy me my dear
+-Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345"
++Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ Content-Length: 40000
+ X-tra-long-header: %repeat[16080 x a]%
+ 
+@@ -889,7 +889,7 @@ Proxy-Connection: Keep-Alive
+ 
+ CONNECT test.remote.haxx.se.%TESTNUMBER:8990 HTTP/1.1
+ Host: test.remote.haxx.se.%TESTNUMBER:8990
+-Proxy-Authorization: Digest username="silly", realm="weirdorealm", nonce="12345", uri="test.remote.haxx.se.%TESTNUMBER:8990", response="e1fbed39c26f4efe284adc0e576ff638"
++Proxy-Authorization: Digest username="silly", realm="weirdorealm", nonce="12345", uri="test.remote.haxx.se.%TESTNUMBER:8990", response="7563505928bc42fdb6f83e05a734315061bbaea7b6e6ff093f8c269194bedbe6", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Proxy-Connection: Keep-Alive
+ 
+diff --git a/tests/data/test1061 b/tests/data/test1061
+index 7624114..1de2d33 100644
+--- a/tests/data/test1061
++++ b/tests/data/test1061
+@@ -17,7 +17,7 @@ HTTP proxy Digest auth
+ # this is returned first since we get no proxy-auth
+ <connect>
+ HTTP/1.1 407 Authorization Required to proxy me my dear
+-Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345"
++Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ Transfer-Encoding: chunked
+ X-tra-long-header: %repeat[16080 x a]%
+ 
+@@ -848,7 +848,7 @@ Server: no
+ 
+ <datacheck>
+ HTTP/1.1 407 Authorization Required to proxy me my dear
+-Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345"
++Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ Transfer-Encoding: chunked
+ X-tra-long-header: %repeat[16080 x a]%
+ 
+@@ -894,7 +894,7 @@ Proxy-Connection: Keep-Alive
+ 
+ CONNECT test.remote.haxx.se.%TESTNUMBER:8990 HTTP/1.1
+ Host: test.remote.haxx.se.%TESTNUMBER:8990
+-Proxy-Authorization: Digest username="silly", realm="weirdorealm", nonce="12345", uri="test.remote.haxx.se.%TESTNUMBER:8990", response="4e23449fa93224834299e7282a70472c"
++Proxy-Authorization: Digest username="silly", realm="weirdorealm", nonce="12345", uri="test.remote.haxx.se.%TESTNUMBER:8990", response="6d6a63ea173d6a34b5922c0b3cec7847f31b4b355e756933686675ca8333b22a", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Proxy-Connection: Keep-Alive
+ 
+diff --git a/tests/data/test1071 b/tests/data/test1071
+index 180c467..f747fbd 100644
+--- a/tests/data/test1071
++++ b/tests/data/test1071
+@@ -19,7 +19,7 @@ HTTP/1.0 401 Authorization Required swsclose
+ Server: testcurl
+ WWW-Authenticate: Blackmagic realm="gimme all yer s3cr3ts"
+ WWW-Authenticate: Basic realm="gimme all yer s3cr3ts"
+-WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344"
++WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344", algorithm=SHA-256
+ Content-Type: text/plain
+ Content-Length: 35
+ Connection: close
+@@ -44,7 +44,7 @@ HTTP/1.0 401 Authorization Required swsclose
+ Server: testcurl
+ WWW-Authenticate: Blackmagic realm="gimme all yer s3cr3ts"
+ WWW-Authenticate: Basic realm="gimme all yer s3cr3ts"
+-WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344"
++WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344", algorithm=SHA-256
+ Content-Type: text/plain
+ Content-Length: 35
+ Connection: close
+@@ -98,7 +98,7 @@ line three
+ four is the number of lines
+ PUT /%TESTNUMBER HTTP/1.0
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="gimme all yer s3cr3ts", nonce="11223344", uri="/%TESTNUMBER", response="df4cef6b52a30e65d472dd848d2055a1"
++Authorization: Digest username="testuser", realm="gimme all yer s3cr3ts", nonce="11223344", uri="/%TESTNUMBER", response="266d2333efd99f76b19d4e8bb23871ed656d259afd639d463df430a35dba571f", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Content-Length: 85
+diff --git a/tests/data/test1072 b/tests/data/test1072
+index f0390fb..f45e8ca 100644
+--- a/tests/data/test1072
++++ b/tests/data/test1072
+@@ -20,7 +20,7 @@ HTTP/1.0 401 Authorization Required swsclose
+ Server: testcurl
+ WWW-Authenticate: Blackmagic realm="gimme all yer s3cr3ts"
+ WWW-Authenticate: Basic realm="gimme all yer s3cr3ts"
+-WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344"
++WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344", algorithm=SHA-256
+ Content-Type: text/plain
+ Content-Length: 0
+ Connection: close
+diff --git a/tests/data/test1079 b/tests/data/test1079
+index 180c483..adde419 100644
+--- a/tests/data/test1079
++++ b/tests/data/test1079
+@@ -12,7 +12,7 @@ HTTP Digest auth
+ <data>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/plain; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -28,7 +28,7 @@ This is not the real page
+ <datacheck>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/plain; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -66,7 +66,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER", response="e340c7cdca0950462070f46ee139e9f7"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER", response="97bb5ea86ffa729554fccb0e7304b13dd6ba233cf5b15f90850f5dafb5f03ff8", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+diff --git a/tests/data/test1095 b/tests/data/test1095
+index 8480c8a..2612f05 100644
+--- a/tests/data/test1095
++++ b/tests/data/test1095
+@@ -11,7 +11,7 @@ HTTP Digest auth
+ <data>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="test \"this\" realm!!", nonce="1053604145"
++WWW-Authenticate: Digest realm="test \"this\" realm!!", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -32,7 +32,7 @@ This IS the real page!
+ <datacheck>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="test \"this\" realm!!", nonce="1053604145"
++WWW-Authenticate: Digest realm="test \"this\" realm!!", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -73,7 +73,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="test \"this\" realm!!", nonce="1053604145", uri="/%TESTNUMBER", response="df3246f44d2bc8de0e9f8fc4d7cf6e95"
++Authorization: Digest username="testuser", realm="test \"this\" realm!!", nonce="1053604145", uri="/%TESTNUMBER", response="a1b7a2f745ea484544531377437fe040addf83497e7b797b51a145b649ac1416", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+diff --git a/tests/data/test1229 b/tests/data/test1229
+index 96cdbfe..77a9aa4 100644
+--- a/tests/data/test1229
++++ b/tests/data/test1229
+@@ -11,7 +11,7 @@ HTTP Digest auth
+ <data>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -32,7 +32,7 @@ This IS the real page!
+ <datacheck>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -73,7 +73,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="\\user\"", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER", response="f2694d426040712584c156d3de72b8d6"
++Authorization: Digest username="\\user\"", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER", response="d26aa8bbdd31d81284fb3bd113b8190a4a3dd422a28ceb00bcbe96ea35f0f0ff", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+diff --git a/tests/data/test1284 b/tests/data/test1284
+index dd2d8b8..85867d3 100644
+--- a/tests/data/test1284
++++ b/tests/data/test1284
+@@ -12,7 +12,7 @@ HTTP Digest auth
+ <data>
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -29,7 +29,7 @@ ok
+ <datacheck>
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -76,7 +76,7 @@ Content-Type: application/x-www-form-urlencoded
+ 
+ POST /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER", response="5763079608de439072861a59ac733515"
++Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER", response="b0098081515a2741732e48787ab6e19a58e5c75aaaef987997eef261903e0d06", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Content-Length: 11
+diff --git a/tests/data/test1285 b/tests/data/test1285
+index 986cb92..9d474a6 100644
+--- a/tests/data/test1285
++++ b/tests/data/test1285
+@@ -12,7 +12,7 @@ HTTP Digest auth
+ <data>
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -29,7 +29,7 @@ ok
+ <datacheck>
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -81,7 +81,7 @@ Content-Length: 0
+ 
+ PUT /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER", response="dc185587d5e8391b347eef194c2a3cd6"
++Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER", response="af70824f0178a9493168393c0909a83ae0075884c67a0ae95c4058751864204c", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Content-Length: 85
+diff --git a/tests/data/test1286 b/tests/data/test1286
+index df0f35f..bec8456 100644
+--- a/tests/data/test1286
++++ b/tests/data/test1286
+@@ -13,7 +13,7 @@ followlocation
+ <data>
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", qop="auth"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", qop="auth", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -37,7 +37,7 @@ Content-Length: 0
+ <datacheck>
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", qop="auth"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", qop="auth", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -86,7 +86,7 @@ HTTP GET --digest increasing nonce-count
+ # - Remove quotes from qop="auth" used by SSPI
+ # The if statement is one line because runtests evaluates one line at a time.
+ <strippart>
+-if(s/^(Authorization: Digest )([^\r\n]+)(\r?\n)$//) { $_ = $1 . join(', ', map { s/^(cnonce=)"[a-zA-Z0-9+\/=]+"$/$1REMOVED/; s/^(response=)"[a-f0-9]{32}"$/$1REMOVED/; s/^qop="auth"$/qop=auth/; $_ } sort split(/, */, $2)) . $3; }
++if(s/^(Authorization: Digest )([^\r\n]+)(\r?\n)$//) { $_ = $1 . join(', ', map { s/^(cnonce=)"[a-zA-Z0-9+\/=]+"$/$1REMOVED/; s/^(response=)"[a-f0-9]{64}"$/$1REMOVED/; s/^qop="auth"$/qop=auth/; $_ } sort split(/, */, $2)) . $3; }
+ </strippart>
+ <protocol>
+ GET /%TESTNUMBER HTTP/1.1
+@@ -96,13 +96,13 @@ Accept: */*
+ 
+ GET /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest cnonce=REMOVED, nc=00000001, nonce="1053604144", qop=auth, realm="testrealm", response=REMOVED, uri="/%TESTNUMBER", username="auser"
++Authorization: Digest algorithm=SHA-256, cnonce=REMOVED, nc=00000001, nonce="1053604144", qop=auth, realm="testrealm", response=REMOVED, uri="/%TESTNUMBER", username="auser"
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+ GET /%TESTNUMBER0001 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest cnonce=REMOVED, nc=00000002, nonce="1053604144", qop=auth, realm="testrealm", response=REMOVED, uri="/%TESTNUMBER0001", username="auser"
++Authorization: Digest algorithm=SHA-256, cnonce=REMOVED, nc=00000002, nonce="1053604144", qop=auth, realm="testrealm", response=REMOVED, uri="/%TESTNUMBER0001", username="auser"
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+diff --git a/tests/data/test1412 b/tests/data/test1412
+index e4720dc..05267d3 100644
+--- a/tests/data/test1412
++++ b/tests/data/test1412
+@@ -18,7 +18,7 @@ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+ WWW-Authenticate: Blackmagic realm="gimme all yer s3cr3ts"
+ WWW-Authenticate: Basic realm="gimme all yer s3cr3ts"
+-WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344"
++WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Connection: close
+ 
+@@ -31,7 +31,7 @@ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+ WWW-Authenticate: Blackmagic realm="gimme all yer s3cr3ts"
+ WWW-Authenticate: Basic realm="gimme all yer s3cr3ts"
+-WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344"
++WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Connection: close
+ 
+@@ -66,7 +66,7 @@ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+ WWW-Authenticate: Blackmagic realm="gimme all yer s3cr3ts"
+ WWW-Authenticate: Basic realm="gimme all yer s3cr3ts"
+-WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344"
++WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Connection: close
+ 
+@@ -108,7 +108,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="gimme all yer s3cr3ts", nonce="11223344", uri="/%TESTNUMBER", response="0390dbe89e31adca0413d11f91f30e7f"
++Authorization: Digest username="testuser", realm="gimme all yer s3cr3ts", nonce="11223344", uri="/%TESTNUMBER", response="4d0f14aedee15f49e559dc24f03ed68b3d3febbdf5f3bae194604aaf5cba571b", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+@@ -119,7 +119,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER0001 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="gimme all yer s3cr3ts", nonce="11223344", uri="/%TESTNUMBER0001", response="0085df91870374c8bf4e94415e7fbf8e"
++Authorization: Digest username="testuser", realm="gimme all yer s3cr3ts", nonce="11223344", uri="/%TESTNUMBER0001", response="69276bfaaa0a6833fb4911c87e106af3804930ff78421ed2fb06cc31053477f5", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+diff --git a/tests/data/test1418 b/tests/data/test1418
+index 7480408..f902256 100644
+--- a/tests/data/test1418
++++ b/tests/data/test1418
+@@ -16,7 +16,7 @@ connection-monitor
+ <data>
+ HTTP/1.1 401 Authentication please!
+ Content-Length: 20
+-WWW-Authenticate: Digest realm="loonie", nonce="314156592"
++WWW-Authenticate: Digest realm="loonie", nonce="314156592", algorithm=SHA-256
+ WWW-Authenticate: Basic
+ 
+ Please auth with me
+@@ -25,7 +25,7 @@ Please auth with me
+ <data3>
+ HTTP/1.1 401 Authentication please!
+ Content-Length: 20
+-WWW-Authenticate: Digest realm="loonie", nonce="314156592"
++WWW-Authenticate: Digest realm="loonie", nonce="314156592", algorithm=SHA-256
+ WWW-Authenticate: Basic
+ 
+ Please auth with me
+@@ -62,7 +62,7 @@ This is not the real page either!
+ <datacheck>
+ HTTP/1.1 401 Authentication please!
+ Content-Length: 20
+-WWW-Authenticate: Digest realm="loonie", nonce="314156592"
++WWW-Authenticate: Digest realm="loonie", nonce="314156592", algorithm=SHA-256
+ WWW-Authenticate: Basic
+ 
+ HTTP/1.1 200 Things are fine in server land
+@@ -101,7 +101,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="loonie", nonce="314156592", uri="/%TESTNUMBER", response="986238b7e0077754944c966f56d9bc77"
++Authorization: Digest username="testuser", realm="loonie", nonce="314156592", uri="/%TESTNUMBER", response="ea9b632a39340931677371f5807370efdbb70b5f6f0e90e06f56c2859ee26593", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+@@ -112,7 +112,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER0003 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="loonie", nonce="314156592", uri="/%TESTNUMBER0003", response="1c6390a67bac3283a9b023402f3b3540"
++Authorization: Digest username="testuser", realm="loonie", nonce="314156592", uri="/%TESTNUMBER0003", response="ef8bf8fcfb82eadb3464f8f1994683862daa6b974052fcf434ead1dccf5777e4", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+diff --git a/tests/data/test1437 b/tests/data/test1437
+index 29e800a..8ba4a36 100644
+--- a/tests/data/test1437
++++ b/tests/data/test1437
+@@ -11,7 +11,7 @@ HTTP Digest auth
+ <data>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", algorithm=MD5, algorithm=MD5, nonce=1, nonce=2
++WWW-Authenticate: Digest realm="testrealm", algorithm=SHA-256, algorithm=SHA-256, nonce=1, nonce=2
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -32,7 +32,7 @@ This IS the real page!
+ <datacheck>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", algorithm=MD5, algorithm=MD5, nonce=1, nonce=2
++WWW-Authenticate: Digest realm="testrealm", algorithm=SHA-256, algorithm=SHA-256, nonce=1, nonce=2
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -73,7 +73,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="2", uri="/%TESTNUMBER", response="4376eb639bf8e7343a6e7b56e1b89c4f", algorithm=MD5
++Authorization: Digest username="testuser", realm="testrealm", nonce="2", uri="/%TESTNUMBER", response="ca621f5327edcc796018e04aad57ff851cb24958073898f72a159731a609b70b", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+diff --git a/tests/data/test153 b/tests/data/test153
+index b55a70a..7cf0263 100644
+--- a/tests/data/test153
++++ b/tests/data/test153
+@@ -13,7 +13,7 @@ HTTP Digest auth
+ <data1>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -24,7 +24,7 @@ This is not the real page
+ <data2>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -49,7 +49,7 @@ This IS the real page!
+ <data1002>
+ HTTP/1.1 401 Authorization re-negotiation please swsbounce
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", algorithm=MD5, nonce="999999", stale=true, qop="auth"
++WWW-Authenticate: Digest realm="testrealm", algorithm=SHA-256, nonce="999999", stale=true, qop="auth"
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -98,7 +98,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER0001 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER0001", response="f4f83139396995bac665f24a1f1055c7"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER0001", response="4545080a8ad5eb954d3b5d27c6cba2f4728b037a4757962729895395c9eb6181", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+@@ -109,13 +109,13 @@ Accept: */*
+ 
+ GET /%TESTNUMBER0002 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER0002", response="f84511b014fdd0ba6494f42871079c32"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER0002", response="e62a64b67cb926b7b93d0de7aaa302d22880e7ccf97524dfe0d587ad9e6f422f", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+ GET /%TESTNUMBER0002 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="999999", uri="/%TESTNUMBER0002", cnonce="MTA4MzIy", nc="00000001", qop="auth", response="25291c357671604a16c0242f56721c07", algorithm=MD5
++Authorization: Digest username="testuser", realm="testrealm", nonce="999999", uri="/%TESTNUMBER0002", cnonce="MTA4MzIy", nc="00000001", qop="auth", response="3e74008524d0879b8bc836ec00f1d1af5fe15e03e9d7c7f353fe157b629e3d5d", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+@@ -123,7 +123,7 @@ Accept: */*
+ <stdout>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -135,13 +135,13 @@ Content-Length: 23
+ This IS the real page!
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+ HTTP/1.1 401 Authorization re-negotiation please swsbounce
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", algorithm=MD5, nonce="999999", stale=true, qop="auth"
++WWW-Authenticate: Digest realm="testrealm", algorithm=SHA-256, nonce="999999", stale=true, qop="auth"
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+diff --git a/tests/data/test154 b/tests/data/test154
+index 4f818f0..a87b9dc 100644
+--- a/tests/data/test154
++++ b/tests/data/test154
+@@ -15,7 +15,7 @@ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+ WWW-Authenticate: Blackmagic realm="gimme all yer s3cr3ts"
+ WWW-Authenticate: Basic realm="gimme all yer s3cr3ts"
+-WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344"
++WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Connection: close
+ 
+@@ -39,7 +39,7 @@ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+ WWW-Authenticate: Blackmagic realm="gimme all yer s3cr3ts"
+ WWW-Authenticate: Basic realm="gimme all yer s3cr3ts"
+-WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344"
++WWW-Authenticate: Digest realm="gimme all yer s3cr3ts", nonce="11223344", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Connection: close
+ 
+@@ -92,7 +92,7 @@ line three
+ four is the number of lines
+ PUT /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="gimme all yer s3cr3ts", nonce="11223344", uri="/%TESTNUMBER", response="b71551e12d1c456e47d8388ecb2edeca"
++Authorization: Digest username="testuser", realm="gimme all yer s3cr3ts", nonce="11223344", uri="/%TESTNUMBER", response="fcd5bf2c7e7d626925bc954c5da480994154ac0b50637ad08b6356eebb7605f6", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Content-Length: 85
+diff --git a/tests/data/test1568 b/tests/data/test1568
+index 409f11f..2c9b3bc 100644
+--- a/tests/data/test1568
++++ b/tests/data/test1568
+@@ -13,7 +13,7 @@ HTTP Digest auth
+ <data>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -34,7 +34,7 @@ This IS the real page!
+ <datacheck>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -78,7 +78,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER", response="9cbbd857a37e45f2bcad5c7d088191df"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER", response="442047563458dbb69262a92c5fe53a18bc4dd8949960386bfe2c9fef6160641e", algorithm=SHA-256
+ User-Agent: lib%TESTNUMBER
+ Accept: */*
+ 
+diff --git a/tests/data/test167 b/tests/data/test167
+index 031b920..c386f6c 100644
+--- a/tests/data/test167
++++ b/tests/data/test167
+@@ -13,7 +13,7 @@ HTTP Digest auth
+ <reply>
+ <data>
+ HTTP/1.1 401 Authorization Required swsclose
+-WWW-Authenticate: Digest realm="weirdorealm", nonce="12345"
++WWW-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ 
+ </data>
+ 
+@@ -27,7 +27,7 @@ Nice auth sir!
+ 
+ <datacheck>
+ HTTP/1.1 401 Authorization Required swsclose
+-WWW-Authenticate: Digest realm="weirdorealm", nonce="12345"
++WWW-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ 
+ HTTP/1.1 200 OK swsclose
+ Server: no
+@@ -68,7 +68,7 @@ Proxy-Connection: Keep-Alive
+ GET http://data.from.server.requiring.digest.hohoho.com/%TESTNUMBER HTTP/1.1
+ Host: data.from.server.requiring.digest.hohoho.com
+ Proxy-Authorization: Basic Zm9vOmJhcg==
+-Authorization: Digest username="digest", realm="weirdorealm", nonce="12345", uri="/%TESTNUMBER", response="13c7c02a252cbe1c46d8669898a3be26"
++Authorization: Digest username="digest", realm="weirdorealm", nonce="12345", uri="/%TESTNUMBER", response="3357ba68a76eefe80a2648bfbed44f52a7ccd2cda44fe73cafc8b5ea757ab94a", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Proxy-Connection: Keep-Alive
+diff --git a/tests/data/test168 b/tests/data/test168
+index d6d4e89..bee2094 100644
+--- a/tests/data/test168
++++ b/tests/data/test168
+@@ -15,7 +15,7 @@ HTTP Digest auth
+ # this is returned first since we get no proxy-auth
+ <data>
+ HTTP/1.1 407 Authorization Required to proxy me my dear swsclose
+-Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345"
++Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ 
+ And you should ignore this data.
+ </data>
+@@ -23,7 +23,7 @@ And you should ignore this data.
+ # then this is returned since we get no server-auth
+ <data1000>
+ HTTP/1.1 401 Authorization to the remote host as well swsbounce swsclose
+-WWW-Authenticate: Digest realm="realmweirdo", nonce="123456"
++WWW-Authenticate: Digest realm="realmweirdo", nonce="123456", algorithm=SHA-256
+ 
+ you should ignore this data too
+ </data1000>
+@@ -38,10 +38,10 @@ Nice auth sir!
+ 
+ <datacheck>
+ HTTP/1.1 407 Authorization Required to proxy me my dear swsclose
+-Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345"
++Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ 
+ HTTP/1.1 401 Authorization to the remote host as well swsbounce swsclose
+-WWW-Authenticate: Digest realm="realmweirdo", nonce="123456"
++WWW-Authenticate: Digest realm="realmweirdo", nonce="123456", algorithm=SHA-256
+ 
+ HTTP/1.1 200 OK swsclose
+ Server: no
+@@ -80,15 +80,15 @@ Proxy-Connection: Keep-Alive
+ 
+ GET http://data.from.server.requiring.digest.hohoho.com/%TESTNUMBER HTTP/1.1
+ Host: data.from.server.requiring.digest.hohoho.com
+-Proxy-Authorization: Digest username="foo", realm="weirdorealm", nonce="12345", uri="/%TESTNUMBER", response="fb8608e00ad9239a3dedb14bc8575976"
++Proxy-Authorization: Digest username="foo", realm="weirdorealm", nonce="12345", uri="/%TESTNUMBER", response="0e99a0ec5838399c97bb672c59a7362bf6dc96e7723ebcec812c97de005e6b21", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Proxy-Connection: Keep-Alive
+ 
+ GET http://data.from.server.requiring.digest.hohoho.com/%TESTNUMBER HTTP/1.1
+ Host: data.from.server.requiring.digest.hohoho.com
+-Proxy-Authorization: Digest username="foo", realm="weirdorealm", nonce="12345", uri="/%TESTNUMBER", response="fb8608e00ad9239a3dedb14bc8575976"
+-Authorization: Digest username="digest", realm="realmweirdo", nonce="123456", uri="/%TESTNUMBER", response="ca87f2d768a231e2d637a55698d5c416"
++Proxy-Authorization: Digest username="foo", realm="weirdorealm", nonce="12345", uri="/%TESTNUMBER", response="0e99a0ec5838399c97bb672c59a7362bf6dc96e7723ebcec812c97de005e6b21", algorithm=SHA-256
++Authorization: Digest username="digest", realm="realmweirdo", nonce="123456", uri="/%TESTNUMBER", response="d04bd4a949c0af7288fe966adf7976056db7f39d0511a363fb990482aa109382", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Proxy-Connection: Keep-Alive
+diff --git a/tests/data/test2024 b/tests/data/test2024
+index 07bf931..c614dea 100644
+--- a/tests/data/test2024
++++ b/tests/data/test2024
+@@ -19,7 +19,7 @@ HTTP/1.1 401 Sorry wrong password
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="1"
++WWW-Authenticate: Digest realm="testrealm", nonce="1", algorithm=SHA-256
+ WWW-Authenticate: Basic realm="testrealm"
+ 
+ This is a bad password page!
+@@ -41,7 +41,7 @@ HTTP/1.1 401 Sorry wrong password (2)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="2"
++WWW-Authenticate: Digest realm="testrealm", nonce="2", algorithm=SHA-256
+ WWW-Authenticate: Basic realm="testrealm"
+ 
+ This is a bad password page!
+@@ -53,7 +53,7 @@ HTTP/1.1 401 Sorry wrong password (3)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="3"
++WWW-Authenticate: Digest realm="testrealm", nonce="3", algorithm=SHA-256
+ WWW-Authenticate: Basic realm="testrealm"
+ 
+ This is a bad password page!
+@@ -74,7 +74,7 @@ HTTP/1.1 401 Sorry wrong password
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="1"
++WWW-Authenticate: Digest realm="testrealm", nonce="1", algorithm=SHA-256
+ WWW-Authenticate: Basic realm="testrealm"
+ 
+ This is a bad password page!
+@@ -88,7 +88,7 @@ HTTP/1.1 401 Sorry wrong password (2)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="2"
++WWW-Authenticate: Digest realm="testrealm", nonce="2", algorithm=SHA-256
+ WWW-Authenticate: Basic realm="testrealm"
+ 
+ This is a bad password page!
+@@ -96,7 +96,7 @@ HTTP/1.1 401 Sorry wrong password (3)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="3"
++WWW-Authenticate: Digest realm="testrealm", nonce="3", algorithm=SHA-256
+ WWW-Authenticate: Basic realm="testrealm"
+ 
+ This is a bad password page!
+@@ -150,7 +150,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER0200 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1", uri="/%TESTNUMBER0200", response="ed646c565f79e2dd9fa37cb5a621213c"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1", uri="/%TESTNUMBER0200", response="e358a732c2c94c6d5f1aa57670feab1c5169f9410678ff282697497abc39fc40", algorithm=SHA-256
+ Accept: */*
+ 
+ GET /%TESTNUMBER0300 HTTP/1.1
+@@ -160,12 +160,12 @@ Accept: */*
+ 
+ GET /%TESTNUMBER0400 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="2", uri="/%TESTNUMBER0400", response="9741ced8caacc6124770187b36f007c5"
++Authorization: Digest username="testuser", realm="testrealm", nonce="2", uri="/%TESTNUMBER0400", response="637720155220c25689dc9e7f2a1311d0e10b827fa3c9b4085221aa07a056b21e", algorithm=SHA-256
+ Accept: */*
+ 
+ GET /%TESTNUMBER0500 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="3", uri="/%TESTNUMBER0500", response="5bc77ec8c2d443b27a1b55f1fd8fbb13"
++Authorization: Digest username="testuser", realm="testrealm", nonce="3", uri="/%TESTNUMBER0500", response="e863795ab4b9c464bce523757a4fba7175df1de328fa47500df3389e175b0ba2", algorithm=SHA-256
+ Accept: */*
+ 
+ </protocol>
+diff --git a/tests/data/test2026 b/tests/data/test2026
+index 81d252a..7cad042 100644
+--- a/tests/data/test2026
++++ b/tests/data/test2026
+@@ -19,7 +19,7 @@ HTTP/1.1 401 Need Basic or Digest auth
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 27
+-WWW-Authenticate: Digest realm="testrealm", nonce="1"
++WWW-Authenticate: Digest realm="testrealm", nonce="1", algorithm=SHA-256
+ WWW-Authenticate: Basic realm="testrealm"
+ 
+ This is not the real page!
+@@ -31,7 +31,7 @@ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+ WWW-Authenticate: Basic realm="testrealm"
+-WWW-Authenticate: Digest realm="testrealm", nonce="2"
++WWW-Authenticate: Digest realm="testrealm", nonce="2", algorithm=SHA-256
+ 
+ This is a bad password page!
+ </data1100>
+@@ -52,7 +52,7 @@ HTTP/1.1 401 Need Basic or Digest auth (2)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 27
+-WWW-Authenticate: Digest realm="testrealm", nonce="3"
++WWW-Authenticate: Digest realm="testrealm", nonce="3", algorithm=SHA-256
+ WWW-Authenticate: Basic realm="testrealm"
+ 
+ This is not the real page!
+@@ -64,7 +64,7 @@ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+ WWW-Authenticate: Basic realm="testrealm"
+-WWW-Authenticate: Digest realm="testrealm", nonce="4"
++WWW-Authenticate: Digest realm="testrealm", nonce="4", algorithm=SHA-256
+ 
+ This is a bad password page!
+ </data1300>
+@@ -75,7 +75,7 @@ HTTP/1.1 401 Sorry wrong password (3)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="5"
++WWW-Authenticate: Digest realm="testrealm", nonce="5", algorithm=SHA-256
+ WWW-Authenticate: Basic realm="testrealm"
+ 
+ This is a bad password page!
+@@ -96,7 +96,7 @@ HTTP/1.1 401 Need Basic or Digest auth
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 27
+-WWW-Authenticate: Digest realm="testrealm", nonce="1"
++WWW-Authenticate: Digest realm="testrealm", nonce="1", algorithm=SHA-256
+ WWW-Authenticate: Basic realm="testrealm"
+ 
+ HTTP/1.1 401 Sorry wrong password
+@@ -104,7 +104,7 @@ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+ WWW-Authenticate: Basic realm="testrealm"
+-WWW-Authenticate: Digest realm="testrealm", nonce="2"
++WWW-Authenticate: Digest realm="testrealm", nonce="2", algorithm=SHA-256
+ 
+ This is a bad password page!
+ HTTP/1.1 200 Things are fine in server land
+@@ -117,7 +117,7 @@ HTTP/1.1 401 Need Basic or Digest auth (2)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 27
+-WWW-Authenticate: Digest realm="testrealm", nonce="3"
++WWW-Authenticate: Digest realm="testrealm", nonce="3", algorithm=SHA-256
+ WWW-Authenticate: Basic realm="testrealm"
+ 
+ HTTP/1.1 401 Sorry wrong password (2)
+@@ -125,14 +125,14 @@ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+ WWW-Authenticate: Basic realm="testrealm"
+-WWW-Authenticate: Digest realm="testrealm", nonce="4"
++WWW-Authenticate: Digest realm="testrealm", nonce="4", algorithm=SHA-256
+ 
+ This is a bad password page!
+ HTTP/1.1 401 Sorry wrong password (3)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="5"
++WWW-Authenticate: Digest realm="testrealm", nonce="5", algorithm=SHA-256
+ WWW-Authenticate: Basic realm="testrealm"
+ 
+ This is a bad password page!
+@@ -185,7 +185,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER0100 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1", uri="/%TESTNUMBER0100", response="5f992a2e761ab926256419f7c685f85b"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1", uri="/%TESTNUMBER0100", response="0de9642a86f3a7a3964315c66d9506f1cdcf0ef3238350f20474cbb77bc082c4", algorithm=SHA-256
+ Accept: */*
+ 
+ GET /%TESTNUMBER0200 HTTP/1.1
+@@ -199,7 +199,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER0300 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="3", uri="/%TESTNUMBER0300", response="132242e602882251929be93228c830ae"
++Authorization: Digest username="testuser", realm="testrealm", nonce="3", uri="/%TESTNUMBER0300", response="79fc20f4f8112c1e22307a3a13a9ee1702258d23d959f47d00f2c96e27913b20", algorithm=SHA-256
+ Accept: */*
+ 
+ GET /%TESTNUMBER0400 HTTP/1.1
+diff --git a/tests/data/test2027 b/tests/data/test2027
+index 0a93387..a68dbe4 100644
+--- a/tests/data/test2027
++++ b/tests/data/test2027
+@@ -26,7 +26,7 @@ HTTP/1.1 401 Need Digest auth
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 27
+-WWW-Authenticate: Digest realm="testrealm", nonce="1"
++WWW-Authenticate: Digest realm="testrealm", nonce="1", algorithm=SHA-256
+ 
+ This is not the real page!
+ </data100>
+@@ -36,7 +36,7 @@ HTTP/1.1 401 Sorry wrong password
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="2"
++WWW-Authenticate: Digest realm="testrealm", nonce="2", algorithm=SHA-256
+ 
+ This is a bad password page!
+ </data1100>
+@@ -47,7 +47,7 @@ HTTP/1.1 401 Need Digest auth (2)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 27
+-WWW-Authenticate: Digest realm="testrealm", nonce="3"
++WWW-Authenticate: Digest realm="testrealm", nonce="3", algorithm=SHA-256
+ 
+ This is not the real page!
+ </data200>
+@@ -67,7 +67,7 @@ HTTP/1.1 401 Need Digest auth (3)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 27
+-WWW-Authenticate: Digest realm="testrealm", nonce="4"
++WWW-Authenticate: Digest realm="testrealm", nonce="4", algorithm=SHA-256
+ 
+ This is not the real page!
+ </data300>
+@@ -77,7 +77,7 @@ HTTP/1.1 401 Sorry wrong password (2)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="5"
++WWW-Authenticate: Digest realm="testrealm", nonce="5", algorithm=SHA-256
+ 
+ This is a bad password page!
+ </data1300>
+@@ -88,7 +88,7 @@ HTTP/1.1 401 Need Digest auth (4)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 27
+-WWW-Authenticate: Digest realm="testrealm", nonce="6"
++WWW-Authenticate: Digest realm="testrealm", nonce="6", algorithm=SHA-256
+ 
+ This is not the real page!
+ </data400>
+@@ -98,7 +98,7 @@ HTTP/1.1 401 Sorry wrong password (3)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="7"
++WWW-Authenticate: Digest realm="testrealm", nonce="7", algorithm=SHA-256
+ 
+ This is a bad password page!
+ </data1400>
+@@ -118,13 +118,13 @@ HTTP/1.1 401 Need Digest auth
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 27
+-WWW-Authenticate: Digest realm="testrealm", nonce="1"
++WWW-Authenticate: Digest realm="testrealm", nonce="1", algorithm=SHA-256
+ 
+ HTTP/1.1 401 Sorry wrong password
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="2"
++WWW-Authenticate: Digest realm="testrealm", nonce="2", algorithm=SHA-256
+ 
+ This is a bad password page!
+ HTTP/1.1 200 Things are fine in server land
+@@ -137,26 +137,26 @@ HTTP/1.1 401 Need Digest auth (3)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 27
+-WWW-Authenticate: Digest realm="testrealm", nonce="4"
++WWW-Authenticate: Digest realm="testrealm", nonce="4", algorithm=SHA-256
+ 
+ HTTP/1.1 401 Sorry wrong password (2)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="5"
++WWW-Authenticate: Digest realm="testrealm", nonce="5", algorithm=SHA-256
+ 
+ This is a bad password page!
+ HTTP/1.1 401 Sorry wrong password (3)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="7"
++WWW-Authenticate: Digest realm="testrealm", nonce="7", algorithm=SHA-256
+ 
+ HTTP/1.1 401 Sorry wrong password (3)
+ Server: Microsoft-IIS/5.0
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 29
+-WWW-Authenticate: Digest realm="testrealm", nonce="7"
++WWW-Authenticate: Digest realm="testrealm", nonce="7", algorithm=SHA-256
+ 
+ This is a bad password page!
+ HTTP/1.1 200 Things are fine in server land (2)
+@@ -208,12 +208,12 @@ Accept: */*
+ 
+ GET /%TESTNUMBER0100 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1", uri="/%TESTNUMBER0100", response="f7fd60eefaff5225971bf9b3d80d6ba6"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1", uri="/%TESTNUMBER0100", response="109eeeb72129be6806ab07234f31bcbeb5585e7c9e167a257f78948eeebed70f", algorithm=SHA-256
+ Accept: */*
+ 
+ GET /%TESTNUMBER0200 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="2", uri="/%TESTNUMBER0200", response="785ca3ef511999f7e9c178195f5b388c"
++Authorization: Digest username="testuser", realm="testrealm", nonce="2", uri="/%TESTNUMBER0200", response="3d44c40a59eb29d082b8dfb6e77b5e5fca5d3535b6191d326b2ae1963a93ba20", algorithm=SHA-256
+ Accept: */*
+ 
+ GET /%TESTNUMBER0300 HTTP/1.1
+@@ -222,22 +222,22 @@ Accept: */*
+ 
+ GET /%TESTNUMBER0300 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="4", uri="/%TESTNUMBER0300", response="4c735d2360fd6848e7cb32a11ae3612b"
++Authorization: Digest username="testuser", realm="testrealm", nonce="4", uri="/%TESTNUMBER0300", response="05688adbaa4f9eeb84a9938ad558f0822f25f463d3ccbf2ed51154b8fbd6f1bb", algorithm=SHA-256
+ Accept: */*
+ 
+ GET /%TESTNUMBER0400 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="5", uri="/%TESTNUMBER0400", response="f5906785511fb60a2af8b1cd53008ead"
++Authorization: Digest username="testuser", realm="testrealm", nonce="5", uri="/%TESTNUMBER0400", response="212dcb75eda2db9b527803c370d190925a612e366d18c034bf5f39a5ad3d9dec", algorithm=SHA-256
+ Accept: */*
+ 
+ GET /%TESTNUMBER0400 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="5", uri="/%TESTNUMBER0400", response="f5906785511fb60a2af8b1cd53008ead"
++Authorization: Digest username="testuser", realm="testrealm", nonce="5", uri="/%TESTNUMBER0400", response="212dcb75eda2db9b527803c370d190925a612e366d18c034bf5f39a5ad3d9dec", algorithm=SHA-256
+ Accept: */*
+ 
+ GET /%TESTNUMBER0500 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="7", uri="/%TESTNUMBER0500", response="8ef4d935fd964a46c3965c0863b52cf1"
++Authorization: Digest username="testuser", realm="testrealm", nonce="7", uri="/%TESTNUMBER0500", response="99556f7e3a4d212d5256b8960af4af7be9b8b4ed1664176fd6cddef4379c304f", algorithm=SHA-256
+ Accept: */*
+ 
+ </protocol>
+diff --git a/tests/data/test206 b/tests/data/test206
+index 19fbbfb..532cd4f 100644
+--- a/tests/data/test206
++++ b/tests/data/test206
+@@ -21,7 +21,7 @@ auth_required
+ # this is returned first since we get no proxy-auth
+ <connect>
+ HTTP/1.1 407 Authorization Required to proxy me my dear
+-Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345"
++Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ Content-Length: 33
+ 
+ And you should ignore this data.
+@@ -48,7 +48,7 @@ Server: no
+ 
+ <datacheck>
+ HTTP/1.1 407 Authorization Required to proxy me my dear
+-Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345"
++Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ Content-Length: 33
+ 
+ HTTP/1.1 200 OK swsbounce
+@@ -93,7 +93,7 @@ Proxy-Connection: Keep-Alive
+ 
+ CONNECT test.remote.haxx.se.%TESTNUMBER:8990 HTTP/1.1
+ Host: test.remote.haxx.se.%TESTNUMBER:8990
+-Proxy-Authorization: Digest username="silly", realm="weirdorealm", nonce="12345", uri="test.remote.haxx.se.%TESTNUMBER:8990", response="003e36decb4dbf6366b3ecb9b87c24ec"
++Proxy-Authorization: Digest username="silly", realm="weirdorealm", nonce="12345", uri="test.remote.haxx.se.%TESTNUMBER:8990", response="27cd774413ddd852b62f5b11afe943a1afbddad9fb93d1ce8ad8eb2d0f7a79eb", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Proxy-Connection: Keep-Alive
+ 
+diff --git a/tests/data/test2076 b/tests/data/test2076
+index 646b7df..f591682 100644
+--- a/tests/data/test2076
++++ b/tests/data/test2076
+@@ -10,7 +10,7 @@ HTTP Digest auth
+ <reply>
+ <data>
+ HTTP/1.1 401 Authorization Required swsclose
+-WWW-Authenticate: Digest realm="testrealm", nonce="1"
++WWW-Authenticate: Digest realm="testrealm", nonce="1", algorithm=SHA-256
+ Content-Length: 26
+ 
+ This is not the real page
+@@ -27,7 +27,7 @@ This IS the real page!
+ 
+ <datacheck>
+ HTTP/1.1 401 Authorization Required swsclose
+-WWW-Authenticate: Digest realm="testrealm", nonce="1"
++WWW-Authenticate: Digest realm="testrealm", nonce="1", algorithm=SHA-256
+ Content-Length: 26
+ 
+ HTTP/1.1 200 OK swsclose
+@@ -65,7 +65,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER?query HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1", uri="/%TESTNUMBER?query", response="5758bd3bbde7f33236e6ccd278eb59af"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1", uri="/%TESTNUMBER?query", response="ea2142fcbf639b657d20068b43cc026537331827b36698ca97777d006d6f3c22", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+diff --git a/tests/data/test245 b/tests/data/test245
+index 78893f0..3018c25 100644
+--- a/tests/data/test245
++++ b/tests/data/test245
+@@ -12,7 +12,7 @@ HTTP Digest auth
+ <data>
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -29,7 +29,7 @@ ok
+ <datacheck>
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -73,7 +73,7 @@ Content-Type: application/x-www-form-urlencoded
+ 
+ POST /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER", response="379a439b1737ba257c1d2f103914b18b"
++Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER", response="1847f9d76a15d257d978282c61b039f8b15e7a919a67768b506255f918f38bdd", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Content-Length: 11
+diff --git a/tests/data/test246 b/tests/data/test246
+index a756028..b29e3bf 100644
+--- a/tests/data/test246
++++ b/tests/data/test246
+@@ -17,7 +17,7 @@ X-Powered-By: ASP.NET
+ 
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -39,7 +39,7 @@ X-Powered-By: ASP.NET
+ 
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -83,7 +83,7 @@ Content-Type: application/x-www-form-urlencoded
+ 
+ POST /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER", response="761e6fc9a760c39d587092e8d840e740"
++Authorization: Digest username="auser", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER", response="658913d8284603124af5f61acb096649fb237c7c27601edbb06b3d319eceae12", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Content-Length: 11
+diff --git a/tests/data/test258 b/tests/data/test258
+index 69f2613..5b5ff92 100644
+--- a/tests/data/test258
++++ b/tests/data/test258
+@@ -19,7 +19,7 @@ HTTP proxy Digest auth
+ HTTP/1.1 407 no, tell me who you are first swsclose
+ Date: Tue, 09 Nov 2010 14:49:00 GMT
+ Server: test-server/fake
+-Proxy-Authenticate: Digest realm="many secrets", nonce="911"
++Proxy-Authenticate: Digest realm="many secrets", nonce="911", algorithm=SHA-256
+ Proxy-Connection: close
+ Content-Length: 0
+ 
+@@ -36,7 +36,7 @@ ok
+ HTTP/1.1 407 no, tell me who you are first swsclose
+ Date: Tue, 09 Nov 2010 14:49:00 GMT
+ Server: test-server/fake
+-Proxy-Authenticate: Digest realm="many secrets", nonce="911"
++Proxy-Authenticate: Digest realm="many secrets", nonce="911", algorithm=SHA-256
+ Proxy-Connection: close
+ Content-Length: 0
+ 
+@@ -108,7 +108,7 @@ bar
+ ------------------------------7c633d5c27ce--
+ POST http://remotehost:54321/we/want/%TESTNUMBER HTTP/1.1
+ Host: remotehost:54321
+-Proxy-Authorization: Digest username="uuuser", realm="many secrets", nonce="911", uri="/we/want/%TESTNUMBER", response="2501654ca391f0b5c8c12a1da77e34cd"
++Proxy-Authorization: Digest username="uuuser", realm="many secrets", nonce="911", uri="/we/want/%TESTNUMBER", response="7b5ca700ae159ee366033b63a59626edf85068ef99b9b008a6acf961182767c0", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Proxy-Connection: Keep-Alive
+diff --git a/tests/data/test259 b/tests/data/test259
+index b3796ce..0fc4649 100644
+--- a/tests/data/test259
++++ b/tests/data/test259
+@@ -17,7 +17,7 @@ HTTP proxy Digest auth
+ HTTP/1.1 407 no, tell me who you are first
+ Date: Tue, 09 Nov 2010 14:49:00 GMT
+ Server: test-server/fake
+-Proxy-Authenticate: Digest realm="many secrets", nonce="911"
++Proxy-Authenticate: Digest realm="many secrets", nonce="911", algorithm=SHA-256
+ Content-Length: 0
+ 
+ </data>
+@@ -33,7 +33,7 @@ ok
+ HTTP/1.1 407 no, tell me who you are first
+ Date: Tue, 09 Nov 2010 14:49:00 GMT
+ Server: test-server/fake
+-Proxy-Authenticate: Digest realm="many secrets", nonce="911"
++Proxy-Authenticate: Digest realm="many secrets", nonce="911", algorithm=SHA-256
+ Content-Length: 0
+ 
+ HTTP/1.1 200 A OK
+@@ -105,7 +105,7 @@ bar
+ ------------------------------7c633d5c27ce--
+ POST http://remotehost:54321/we/want/%TESTNUMBER HTTP/1.1
+ Host: remotehost:54321
+-Proxy-Authorization: Digest username="uuuser", realm="many secrets", nonce="911", uri="/we/want/%TESTNUMBER", response="b479994d13e60f3aa192a67c5892ddc5"
++Proxy-Authorization: Digest username="uuuser", realm="many secrets", nonce="911", uri="/we/want/%TESTNUMBER", response="d03420bc54d96e7a6f19af784d7c95e93ba62e9d5bdb60b5278c42d78e70371e", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Proxy-Connection: Keep-Alive
+diff --git a/tests/data/test273 b/tests/data/test273
+index 4dc23e0..0cd83c9 100644
+--- a/tests/data/test273
++++ b/tests/data/test273
+@@ -11,8 +11,8 @@ HTTP Digest auth
+ <data>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ 
+ This is not the real page
+@@ -32,8 +32,8 @@ This IS the real page!
+ <datacheck>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ 
+ HTTP/1.1 200 OK swsclose
+@@ -73,7 +73,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER", response="576ae57b1db0039f8c0de43ef58e49e3"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER", response="24ab31dfe4ad492657cd2613d9d0b7985482b9318ff0c43dc1469b4ec5626330", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+diff --git a/tests/data/test335 b/tests/data/test335
+index a376f40..a9e6a28 100644
+--- a/tests/data/test335
++++ b/tests/data/test335
+@@ -17,7 +17,7 @@ HTTP auth in URL
+ # this is returned first since we get no proxy-auth
+ <data>
+ HTTP/1.1 407 Authorization Required to proxy me my dear swsclose
+-Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345"
++Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ 
+ And you should ignore this data.
+ </data>
+@@ -25,7 +25,7 @@ And you should ignore this data.
+ # then this is returned since we get no server-auth
+ <data1000>
+ HTTP/1.1 401 Authorization to the remote host as well swsbounce swsclose
+-WWW-Authenticate: Digest realm="realmweirdo", nonce="123456"
++WWW-Authenticate: Digest realm="realmweirdo", nonce="123456", algorithm=SHA-256
+ 
+ you should ignore this data too
+ </data1000>
+@@ -40,10 +40,10 @@ Nice auth sir!
+ 
+ <datacheck>
+ HTTP/1.1 407 Authorization Required to proxy me my dear swsclose
+-Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345"
++Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ 
+ HTTP/1.1 401 Authorization to the remote host as well swsbounce swsclose
+-WWW-Authenticate: Digest realm="realmweirdo", nonce="123456"
++WWW-Authenticate: Digest realm="realmweirdo", nonce="123456", algorithm=SHA-256
+ 
+ HTTP/1.1 200 OK swsclose
+ Server: no
+@@ -82,15 +82,15 @@ Proxy-Connection: Keep-Alive
+ 
+ GET http://data.from.server.requiring.digest.hohoho.com/%TESTNUMBER HTTP/1.1
+ Host: data.from.server.requiring.digest.hohoho.com
+-Proxy-Authorization: Digest username="foo", realm="weirdorealm", nonce="12345", uri="/%TESTNUMBER", response="f61609cd8f5bb205ef4e169b2c5626cb"
++Proxy-Authorization: Digest username="foo", realm="weirdorealm", nonce="12345", uri="/%TESTNUMBER", response="ab7703534a323ca4e2400229741bafa6b5386d894ee08ece9e4c5b56d59bff6d", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Proxy-Connection: Keep-Alive
+ 
+ GET http://data.from.server.requiring.digest.hohoho.com/%TESTNUMBER HTTP/1.1
+ Host: data.from.server.requiring.digest.hohoho.com
+-Proxy-Authorization: Digest username="foo", realm="weirdorealm", nonce="12345", uri="/%TESTNUMBER", response="f61609cd8f5bb205ef4e169b2c5626cb"
+-Authorization: Digest username="digest", realm="realmweirdo", nonce="123456", uri="/%TESTNUMBER", response="08a2e2e684047f4219a38ddc189ac00c"
++Proxy-Authorization: Digest username="foo", realm="weirdorealm", nonce="12345", uri="/%TESTNUMBER", response="ab7703534a323ca4e2400229741bafa6b5386d894ee08ece9e4c5b56d59bff6d", algorithm=SHA-256
++Authorization: Digest username="digest", realm="realmweirdo", nonce="123456", uri="/%TESTNUMBER", response="785742b3da4f9d31c14267e27bf85c4736e447b93aba32432f8c06c68a63cef4", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Proxy-Connection: Keep-Alive
+diff --git a/tests/data/test388 b/tests/data/test388
+index 300c88f..bc11979 100644
+--- a/tests/data/test388
++++ b/tests/data/test388
+@@ -13,7 +13,7 @@ HTTP Digest auth
+ <data1>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -24,7 +24,7 @@ This is not the real page
+ <data2>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -49,7 +49,7 @@ This IS the real page!
+ <data1002>
+ HTTP/1.1 401 Authorization re-negotiation please swsbounce
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", algorithm=MD5, nonce="999999", stale=true, qop="crazy, auth"
++WWW-Authenticate: Digest realm="testrealm", algorithm=SHA-256, nonce="999999", stale=true, qop="crazy, auth"
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -98,7 +98,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER0001 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER0001", response="ea598bbfdb5c54b7352c977e3885e44d"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER0001", response="81f1c12bb5076f39c7fa4fccbaf7c0e9ee983fc35619a101b60eb96c434026c9", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+@@ -109,13 +109,13 @@ Accept: */*
+ 
+ GET /%TESTNUMBER0002 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER0002", response="921a8e6db782d6359db1f40d9ed7e6a6"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER0002", response="e50291b9998dca5f9195b091d09de9ae8c1f1ccefe48300ccd2d1bcc71a86160", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+ GET /%TESTNUMBER0002 HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="999999", uri="/%TESTNUMBER0002", cnonce="MTA4MzIy", nc="00000001", qop="auth", response="25291c357671604a16c0242f56721c07", algorithm=MD5
++Authorization: Digest username="testuser", realm="testrealm", nonce="999999", uri="/%TESTNUMBER0002", cnonce="MTA4MzIy", nc="00000001", qop="auth", response="b213fe101aa1fc34ef3df373c8ebf52a85a5752330e1d582318a3fd6c6e81fb9", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+@@ -123,7 +123,7 @@ Accept: */*
+ <stdout>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -135,13 +135,13 @@ Content-Length: 23
+ This IS the real page!
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+ HTTP/1.1 401 Authorization re-negotiation please swsbounce
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", algorithm=MD5, nonce="999999", stale=true, qop="crazy, auth"
++WWW-Authenticate: Digest realm="testrealm", algorithm=SHA-256, nonce="999999", stale=true, qop="crazy, auth"
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+diff --git a/tests/data/test540 b/tests/data/test540
+index ef13108..2817e27 100644
+--- a/tests/data/test540
++++ b/tests/data/test540
+@@ -18,7 +18,7 @@ connection-monitor
+ # this is returned first since we get no proxy-auth
+ <data>
+ HTTP/1.1 407 Authorization Required to proxy me my dear
+-Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345"
++Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ Content-Length: 33
+ 
+ And you should ignore this data.
+@@ -35,7 +35,7 @@ Nice proxy auth sir!
+ 
+ <datacheck>
+ HTTP/1.1 407 Authorization Required to proxy me my dear
+-Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345"
++Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ Content-Length: 33
+ 
+ HTTP/1.1 200 OK
+@@ -44,7 +44,7 @@ Server: no
+ 
+ Nice proxy auth sir!
+ HTTP/1.1 407 Authorization Required to proxy me my dear
+-Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345"
++Proxy-Authenticate: Digest realm="weirdorealm", nonce="12345", algorithm=SHA-256
+ Content-Length: 33
+ 
+ HTTP/1.1 200 OK
+@@ -87,7 +87,7 @@ Proxy-Connection: Keep-Alive
+ 
+ GET http://test.remote.example.com/path/%TESTNUMBER HTTP/1.1
+ Host: custom.set.host.name
+-Proxy-Authorization: Digest username="silly", realm="weirdorealm", nonce="12345", uri="/path/%TESTNUMBER", response="ca507dcf189196b6a5374d3233042261"
++Proxy-Authorization: Digest username="silly", realm="weirdorealm", nonce="12345", uri="/path/%TESTNUMBER", response="231d666d22cbff826d3dbd0fe4f29c891fddea45617607166f416eb27e6d57d3", algorithm=SHA-256
+ Accept: */*
+ Proxy-Connection: Keep-Alive
+ 
+@@ -98,7 +98,7 @@ Proxy-Connection: Keep-Alive
+ 
+ GET http://test.remote.example.com/path/%TESTNUMBER HTTP/1.1
+ Host: custom.set.host.name
+-Proxy-Authorization: Digest username="silly", realm="weirdorealm", nonce="12345", uri="/path/%TESTNUMBER", response="ca507dcf189196b6a5374d3233042261"
++Proxy-Authorization: Digest username="silly", realm="weirdorealm", nonce="12345", uri="/path/%TESTNUMBER", response="231d666d22cbff826d3dbd0fe4f29c891fddea45617607166f416eb27e6d57d3", algorithm=SHA-256
+ Accept: */*
+ Proxy-Connection: Keep-Alive
+ 
+diff --git a/tests/data/test551 b/tests/data/test551
+index 452da39..eb6cb52 100644
+--- a/tests/data/test551
++++ b/tests/data/test551
+@@ -17,7 +17,7 @@ HTTP proxy Digest auth
+ <data>
+ HTTP/1.1 407 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-Proxy-Authenticate: Digest realm="something fun to read", nonce="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
++Proxy-Authenticate: Digest realm="something fun to read", nonce="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Connection: close
+ 
+@@ -38,7 +38,7 @@ Contents of that page you requested, sir.
+ <datacheck>
+ HTTP/1.1 407 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-Proxy-Authenticate: Digest realm="something fun to read", nonce="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
++Proxy-Authenticate: Digest realm="something fun to read", nonce="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Connection: close
+ 
+@@ -86,7 +86,7 @@ Content-Type: application/x-www-form-urlencoded
+ this is the blurb we want to upload
+ POST http://test.remote.example.com/path/%TESTNUMBER HTTP/1.1
+ Host: test.remote.example.com
+-Proxy-Authorization: Digest username="s1lly", realm="something fun to read", nonce="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", uri="/path/%TESTNUMBER", response="3325240726fbdaf1e61f3a0dd40b930c"
++Proxy-Authorization: Digest username="s1lly", realm="something fun to read", nonce="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", uri="/path/%TESTNUMBER", response="6c64947ae0afd817767859f8fd0a5aad374a36cf8015e9e97443d02b0ca04b4d", algorithm=SHA-256
+ Accept: */*
+ Proxy-Connection: Keep-Alive
+ Content-Length: 36
+diff --git a/tests/data/test552 b/tests/data/test552
+index 2658e73..e35b69d 100644
+--- a/tests/data/test552
++++ b/tests/data/test552
+@@ -19,7 +19,7 @@ HTTP proxy Digest auth
+ <data>
+ HTTP/1.1 407 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-Proxy-Authenticate: Digest realm="something fun to read", nonce="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
++Proxy-Authenticate: Digest realm="something fun to read", nonce="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Connection: close
+ 
+@@ -78,7 +78,7 @@ Content-Type: application/x-www-form-urlencoded
+ 
+ %repeat[7000 x test data%00]%POST http://test.remote.example.com/path/%TESTNUMBER HTTP/1.1
+ Host: test.remote.example.com
+-Proxy-Authorization: Digest username="s1lly", realm="something fun to read", nonce="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", uri="/path/%TESTNUMBER", response="be7aedc47d821b6d847c445ded782c43"
++Proxy-Authorization: Digest username="s1lly", realm="something fun to read", nonce="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", uri="/path/%TESTNUMBER", response="4ab49e8adc8084178c96269b08a485355bea6e3d28bb90a600fbfd21cd5f7e21", algorithm=SHA-256
+ Accept: */*
+ Proxy-Connection: Keep-Alive
+ Content-Length: 70000
+diff --git a/tests/data/test565 b/tests/data/test565
+index 2587c68..9f1e3bf 100644
+--- a/tests/data/test565
++++ b/tests/data/test565
+@@ -18,7 +18,7 @@ X-Powered-By: ASP.NET
+ 
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -39,7 +39,7 @@ X-Powered-By: ASP.NET
+ 
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -88,7 +88,7 @@ Content-Type: application/x-www-form-urlencoded
+ 
+ POST /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="foo", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER", response="877424f750af047634dbd94f9933217b"
++Authorization: Digest username="foo", realm="testrealm", nonce="1053604144", uri="/%TESTNUMBER", response="7c201dab26984ce9cea2b8be042773b8cf29d88da4eda5a90eb61bf8c0c7550b", algorithm=SHA-256
+ Accept: */*
+ Transfer-Encoding: chunked
+ Content-Type: application/x-www-form-urlencoded
+diff --git a/tests/data/test579 b/tests/data/test579
+index 476499f..97c49b5 100644
+--- a/tests/data/test579
++++ b/tests/data/test579
+@@ -17,7 +17,7 @@ X-Powered-By: ASP.NET
+ 
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+@@ -38,7 +38,7 @@ X-Powered-By: ASP.NET
+ 
+ HTTP/1.1 401 authentication please swsbounce
+ Server: Microsoft-IIS/6.0
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604144"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604144", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 0
+ 
+diff --git a/tests/data/test64 b/tests/data/test64
+index 0f0516e..8d3ac31 100644
+--- a/tests/data/test64
++++ b/tests/data/test64
+@@ -11,7 +11,7 @@ HTTP Digest auth
+ <data>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -32,7 +32,7 @@ This IS the real page!
+ <datacheck>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -73,7 +73,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER", response="c55f7f30d83d774a3d2dcacf725abaca"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER", response="6f0389a6425f706f9e96844fbc1f63a400495a5c834fce88822e742a0cf54359", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+diff --git a/tests/data/test65 b/tests/data/test65
+index fcf4356..4fb7982 100644
+--- a/tests/data/test65
++++ b/tests/data/test65
+@@ -11,7 +11,7 @@ HTTP Digest auth
+ <data>
+ HTTP/1.1 401 Authorization Required
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="2053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="2053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -32,7 +32,7 @@ This is not the real page either
+ <datacheck>
+ HTTP/1.1 401 Authorization Required
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="2053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="2053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -73,7 +73,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="2053604145", uri="/%TESTNUMBER", response="66d68d3251f1839576ba7c766cf9205b"
++Authorization: Digest username="testuser", realm="testrealm", nonce="2053604145", uri="/%TESTNUMBER", response="f6b00c33f13ec680344bfcbcdd8ffc3ab82fc31686a80528d35eebbb77fdc585", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+diff --git a/tests/data/test72 b/tests/data/test72
+index 176d0df..309e878 100644
+--- a/tests/data/test72
++++ b/tests/data/test72
+@@ -12,7 +12,7 @@ HTTP Digest auth
+ HTTP/1.1 401 Authorization Required
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+ WWW-Authenticate: Basic realm="foothis"
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604199"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604199", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -34,7 +34,7 @@ This IS the real page!
+ HTTP/1.1 401 Authorization Required
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+ WWW-Authenticate: Basic realm="foothis"
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604199"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604199", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Content-Length: 26
+ 
+@@ -75,7 +75,7 @@ Accept: */*
+ 
+ GET /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1053604199", uri="/%TESTNUMBER", response="9fcd1330377365a09bbcb33b2cbb25bd"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1053604199", uri="/%TESTNUMBER", response="db9b734980841930c6f50b83f4a39cfbde59cb8603f5eb9459f4bdb389c618f6", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ 
+diff --git a/tests/data/test88 b/tests/data/test88
+index e3f68c0..4bfd26a 100644
+--- a/tests/data/test88
++++ b/tests/data/test88
+@@ -15,7 +15,7 @@ auth_required
+ <data>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Connection: close
+ 
+@@ -36,7 +36,7 @@ This IS the real page!
+ <datacheck>
+ HTTP/1.1 401 Authorization Required swsclose
+ Server: Apache/1.3.27 (Darwin) PHP/4.1.2
+-WWW-Authenticate: Digest realm="testrealm", nonce="1053604145"
++WWW-Authenticate: Digest realm="testrealm", nonce="1053604145", algorithm=SHA-256
+ Content-Type: text/html; charset=iso-8859-1
+ Connection: close
+ 
+@@ -84,7 +84,7 @@ Content-Length: 0
+ 
+ PUT /%TESTNUMBER HTTP/1.1
+ Host: %HOSTIP:%HTTPPORT
+-Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER", response="78a49fa53d0c228778297687d4168e71"
++Authorization: Digest username="testuser", realm="testrealm", nonce="1053604145", uri="/%TESTNUMBER", response="0ae5ace5b8826b1f92fe6584293561ceb7167b92142fc43d5bc3b74e740e464d", algorithm=SHA-256
+ User-Agent: curl/%VERSION
+ Accept: */*
+ Content-Length: 85
+diff --git a/tests/runtests.pl b/tests/runtests.pl
+index 32e0680..5c6b900 100755
+--- a/tests/runtests.pl
++++ b/tests/runtests.pl
+@@ -779,7 +779,7 @@ sub checksystemfeatures {
+     #
+     $feature{"cookies"} = 1;
+     # Use this as a proxy for any cryptographic authentication
+-    $feature{"crypto"} = $feature{"NTLM"} || $feature{"Kerberos"} || $feature{"SPNEGO"};
++    $feature{"crypto"} = $feature{"NTLM"} || $feature{"Kerberos"} || $feature{"SPNEGO"} || $feature{"OpenSSL"};
+     $feature{"DoH"} = 1;
+     $feature{"HTTP-auth"} = 1;
+     $feature{"Mime"} = 1;
