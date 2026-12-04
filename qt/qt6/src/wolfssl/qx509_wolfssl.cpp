@@ -83,6 +83,23 @@ bool isCaCertificate(const QSslCertificate &cert)
     return false;
 }
 
+/* keyUsage (RFC 5280, 4.2.1.3): may the certificate sign certificates?
+ * X509CertificateGeneric keeps the extension as the DER BIT STRING;
+ * keyCertSign is bit 5. Without the extension, any use is allowed. */
+bool mayIssueCertificates(const QSslCertificate &cert)
+{
+    const auto extensions = cert.extensions();
+    for (const QSslCertificateExtension &extension : extensions) {
+        if (extension.oid() != "2.5.29.15"_L1)
+            continue;
+        const QByteArray bits = extension.value().toByteArray();
+        if (bits.size() < 4 || bits.at(0) != 0x03)
+            return false;
+        return (quint8(bits.at(3)) & 0x04) != 0;
+    }
+    return true;
+}
+
 } /* unnamed namespace */
 
 TlsKey *X509CertificateWolfSSL::publicKey() const
@@ -261,8 +278,11 @@ QList<QSslError> X509CertificateWolfSSL::verify(
 
         /* wolfSSL refuses chain CAs without basicConstraints cA, but it may
          * fail on another check first (such as keyCertSign without cA), so
-         * look at the extension here. */
-        if (!isCaCertificate(cert)) {
+         * look at the extension here. The certificate manager does not check
+         * keyCertSign when it loads a CA (the handshake does), so check that
+         * here too, except for a self-signed root. */
+        if (!isCaCertificate(cert)
+            || (!cert.isSelfSigned() && !mayIssueCertificates(cert))) {
             errors << QSslError(QSslError::InvalidCaCertificate, cert);
             issuerMissing = true;
             continue;
@@ -271,15 +291,27 @@ QList<QSslError> X509CertificateWolfSSL::verify(
                 cm.get(), bytes(der), long(der.size()), WOLFSSL_FILETYPE_ASN1,
                 0, WOLFSSL_LOAD_FLAG_DATE_ERR_OKAY, WOLFSSL_CHAIN_CA);
         issuerMissing = loaded != WOLFSSL_SUCCESS;
+        /* A certificate that verified but cannot act as an issuer (for
+         * example a CA without keyCertSign) needs its own error: the missing
+         * issuer of the certificate below is not reported. */
+        if (issuerMissing && verified == WOLFSSL_SUCCESS) {
+            QSslError::SslError error =
+                    sslErrorFromWolfSSL(loaded, int(depth), chain);
+            if (error == QSslError::UnspecifiedError)
+                error = QSslError::InvalidCaCertificate;
+            errors << QSslError(error, cert);
+        }
     }
 
     addValidityErrors(&errors);
 
-    /* As in the OpenSSL backend, these come first. */
+    /* These come first. Every certificate in the chain is checked for
+     * blacklisting, including the root, as in the TLS and DTLS paths. */
     QList<QSslError> result;
-    if (chain.constFirst().isBlacklisted())
-        result << QSslError(QSslError::CertificateBlacklisted,
-                            chain.constFirst());
+    for (const QSslCertificate &cert : chain) {
+        if (cert.isBlacklisted())
+            result << QSslError(QSslError::CertificateBlacklisted, cert);
+    }
     if (!hostName.isEmpty()
         && !TlsCryptograph::isMatchingHostname(chain.constFirst(), hostName)) {
         result << QSslError(QSslError::HostNameMismatch, chain.constFirst());
