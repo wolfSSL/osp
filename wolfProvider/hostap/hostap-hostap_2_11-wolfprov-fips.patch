@@ -1,5 +1,47 @@
+diff --git a/hostapd/Makefile b/hostapd/Makefile
+index ca4439234..449c553b4 100644
+--- a/hostapd/Makefile
++++ b/hostapd/Makefile
+@@ -729,6 +729,7 @@ endif
+ 
+ ifeq ($(CONFIG_TLS), openssl)
+ CFLAGS += -DCRYPTO_RSA_OAEP_SHA256
++CFLAGS += -DCRYPTO_DRBG_RANDOM
+ CONFIG_CRYPTO=openssl
+ ifdef TLS_FUNCS
+ OBJS += ../src/crypto/tls_openssl.o
+diff --git a/src/common/dpp_backup.c b/src/common/dpp_backup.c
+index fb3f776d2..74637e3e5 100644
+--- a/src/common/dpp_backup.c
++++ b/src/common/dpp_backup.c
+@@ -11,6 +11,7 @@
+ #include "utils/common.h"
+ #include "crypto/aes.h"
+ #include "crypto/aes_siv.h"
++#include "crypto/random.h"
+ #include "tls/asn1.h"
+ #include "dpp.h"
+ #include "dpp_i.h"
+@@ -272,7 +273,7 @@ dpp_build_pw_recipient_info(struct dpp_authentication *auth, size_t hash_len,
+ 	int res;
+ 
+ 	salt = wpabuf_alloc(64);
+-	if (!salt || os_get_random(wpabuf_put(salt, 64), 64) < 0)
++	if (!salt || random_get_bytes(wpabuf_put(salt, 64), 64) < 0)
+ 		goto fail;
+ 	wpa_hexdump_buf(MSG_DEBUG, "DPP: PBKDF2 salt", salt);
+ 
+@@ -438,7 +439,7 @@ static struct wpabuf * dpp_gen_random(size_t len)
+ 	struct wpabuf *key;
+ 
+ 	key = wpabuf_alloc(len);
+-	if (!key || os_get_random(wpabuf_put(key, len), len) < 0) {
++	if (!key || random_get_bytes(wpabuf_put(key, len), len) < 0) {
+ 		wpabuf_free(key);
+ 		key = NULL;
+ 	}
 diff --git a/src/crypto/crypto_openssl.c b/src/crypto/crypto_openssl.c
-index 2d8ff60aa..5c158d33d 100644
+index 2d8ff60aa..67df57540 100644
 --- a/src/crypto/crypto_openssl.c
 +++ b/src/crypto/crypto_openssl.c
 @@ -190,13 +190,24 @@ static int EC_GROUP_get_curve(const EC_GROUP *group, BIGNUM *p, BIGNUM *a,
@@ -28,6 +70,86 @@ index 2d8ff60aa..5c158d33d 100644
  #endif /* OpenSSL version >= 3.0 */
  }
  
+@@ -742,7 +753,7 @@ int crypto_dh_init(u8 generator, const u8 *prime, size_t prime_len, u8 *privkey,
+ {
+ 	size_t pubkey_len, pad;
+ 
+-	if (os_get_random(privkey, prime_len) < 0)
++	if (crypto_get_random(privkey, prime_len) < 0)
+ 		return -1;
+ 	if (os_memcmp(privkey, prime, prime_len) > 0) {
+ 		/* Make sure private value is smaller than prime */
+diff --git a/src/crypto/random.c b/src/crypto/random.c
+index 548b60dba..715cea3fb 100644
+--- a/src/crypto/random.c
++++ b/src/crypto/random.c
+@@ -101,6 +101,7 @@ static void random_mix_pool(const void *buf, size_t len)
+ }
+ 
+ 
++#ifndef CRYPTO_DRBG_RANDOM
+ static void random_extract(u8 *out)
+ {
+ 	unsigned int i;
+@@ -126,6 +127,7 @@ static void random_extract(u8 *out)
+ 	hash_ptr[0] ^= hash_ptr[4];
+ 	os_memcpy(out, hash, EXTRACT_LEN);
+ }
++#endif /* CRYPTO_DRBG_RANDOM */
+ 
+ 
+ void random_add_randomness(const void *buf, size_t len)
+@@ -158,6 +160,25 @@ void random_add_randomness(const void *buf, size_t len)
+ 
+ int random_get_bytes(void *buf, size_t len)
+ {
++#ifdef CRYPTO_DRBG_RANDOM
++	wpa_printf(MSG_MSGDUMP, "Get randomness: len=%u entropy=%u",
++		   (unsigned int) len, entropy);
++
++	/* Keys and nonces come only from the crypto module's DRBG */
++	if (crypto_get_random(buf, len) < 0) {
++		wpa_printf(MSG_ERROR,
++			   "random: Crypto module failed to generate random bytes");
++		return -1;
++	}
++	wpa_hexdump_key(MSG_EXCESSIVE, "random from crypto module", buf, len);
++
++	if (entropy < len)
++		entropy = 0;
++	else
++		entropy -= len;
++
++	return 0;
++#else /* CRYPTO_DRBG_RANDOM */
+ 	int ret;
+ 	u8 *bytes = buf;
+ 	size_t left;
+@@ -213,6 +234,7 @@ int random_get_bytes(void *buf, size_t len)
+ 		entropy -= len;
+ 
+ 	return ret;
++#endif /* CRYPTO_DRBG_RANDOM */
+ }
+ 
+ 
+diff --git a/src/crypto/random.h b/src/crypto/random.h
+index d13e1c492..2c0460c7e 100644
+--- a/src/crypto/random.h
++++ b/src/crypto/random.h
+@@ -13,7 +13,12 @@
+ #define random_init(e) do { } while (0)
+ #define random_deinit() do { } while (0)
+ #define random_add_randomness(b, l) do { } while (0)
++#ifdef CRYPTO_DRBG_RANDOM
++int crypto_get_random(void *buf, size_t len);
++#define random_get_bytes(b, l) crypto_get_random((b), (l))
++#else /* CRYPTO_DRBG_RANDOM */
+ #define random_get_bytes(b, l) os_get_random((b), (l))
++#endif /* CRYPTO_DRBG_RANDOM */
+ #define random_pool_ready() 1
+ #define random_mark_pool_ready() do { } while (0)
+ #else /* CONFIG_NO_RANDOM_POOL */
 diff --git a/tests/hwsim/hostapd.py b/tests/hwsim/hostapd.py
 index ebb2e328a..1726f6e6d 100644
 --- a/tests/hwsim/hostapd.py
@@ -595,3 +717,15 @@ index 31dfb9d57..424b48b28 100755
  
  	mkdir -p /var/run/dbus
  	touch /var/run/dbus/hwsim-test
+diff --git a/wpa_supplicant/Makefile b/wpa_supplicant/Makefile
+index 743c8acd6..0a5ded9c4 100644
+--- a/wpa_supplicant/Makefile
++++ b/wpa_supplicant/Makefile
+@@ -1205,6 +1205,7 @@ endif
+ 
+ ifeq ($(CONFIG_TLS), openssl)
+ CFLAGS += -DCRYPTO_RSA_OAEP_SHA256
++CFLAGS += -DCRYPTO_DRBG_RANDOM
+ ifdef TLS_FUNCS
+ CFLAGS += -DEAP_TLS_OPENSSL
+ OBJS += ../src/crypto/tls_openssl.o

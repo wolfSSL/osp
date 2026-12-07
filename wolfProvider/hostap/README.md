@@ -8,6 +8,14 @@ variant, one patch for both wolfCrypt FIPS v5.2.4 and v7. It includes the
 changes above and also:
 
 - loads `libwolfprov` when hostapd and wpa_supplicant start;
+- takes keys, nonces and other secret random values only from the module's
+  DRBG through `crypto_get_random()` (`RAND_bytes`). Before, they came from
+  the kernel's `getrandom()`, XORed with hostapd's own pool when that is
+  built in. The hostapd and wpa_supplicant Makefiles define
+  `CRYPTO_DRBG_RANDOM` for `CONFIG_TLS=openssl`, which switches
+  `random_get_bytes()`; other crypto backends keep the old source. The DH
+  private key in `crypto_dh_init()` and the DPP configurator backup key and
+  PBKDF2 salt in `src/common/dpp_backup.c` use it too;
 - makes the WPA2-Enterprise test helper use hostapd's own EAP server,
   because RADIUS needs MD5;
 - gives `ap_wpa2_psk`, `ap_wpa2_ptk_rekey` and the cipher test helpers a
@@ -41,6 +49,10 @@ Results with wolfProvider 1.2.2, replace-default:
 
 With `WOLFPROV_FORCE_FAIL=1` hostapd and wpa_supplicant do not start on
 either module, so no test runs.
+
+With only `RAND_bytes` made to fail (an `LD_PRELOAD` shim), `ap_wpa2_psk`
+and `ap_wpa2_gtk_rekey` fail with this patch and pass with the patch before
+the DRBG change, which shows their keys and nonces come from the module.
 
 The nine EAP-FAST tests are converted in the FIPS patch only. Unconverted
 they also fail on non-FIPS wolfProvider, which has no MD4.
