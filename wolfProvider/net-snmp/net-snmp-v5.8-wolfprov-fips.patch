@@ -1,26 +1,35 @@
 diff --git a/configure.d/config_project_with_enable b/configure.d/config_project_with_enable
-index daa0ccc0fb..d57c672699 100644
+index daa0ccc0fb..91ac9953d4 100644
 --- a/configure.d/config_project_with_enable
 +++ b/configure.d/config_project_with_enable
-@@ -386,6 +386,18 @@ NETSNMP_ARG_WITH(mibfiles,
+@@ -386,6 +386,10 @@ NETSNMP_ARG_WITH(mibfiles,
  #   Project: Library: Security configuration
  ##
  
-+NETSNMP_ARG_ENABLE(wolfprov-fips,
-+[  --enable-wolfprov-fips          Build for wolfProvider FIPS. Turns off MD5
-+                                  authentication and DES encryption.])
-+if test "x$enable_wolfprov_fips" = "xyes"; then
-+  if test "x$enable_md5" = "xyes" -o "x$enable_des" = "xyes" -o \
-+          "x$enable_internal_md5" = "xyes"; then
-+    AC_MSG_ERROR(--enable-wolfprov-fips can not be combined with MD5 or DES support)
-+  fi
-+  enable_md5=no
-+  enable_des=no
-+fi
++# MD5 and DES are not in the FIPS set
++enable_md5=no
++enable_des=no
 +
  NETSNMP_ARG_ENABLE(des,
  [  --disable-des                   Do not support DES encryption.])
  if test "x$enable_des" = "xno"; then
+diff --git a/include/net-snmp/net-snmp-config.h.in b/include/net-snmp/net-snmp-config.h.in
+index 298fb3ee35..92bb73e3af 100644
+--- a/include/net-snmp/net-snmp-config.h.in
++++ b/include/net-snmp/net-snmp-config.h.in
+@@ -1471,10 +1471,10 @@
+ #undef NETSNMP_DISABLE_APPS
+ 
+ /* Define if DES encryption should not be supported */
+-#undef NETSNMP_DISABLE_DES
++#define NETSNMP_DISABLE_DES 1
+ 
+ /* Define if MD5 authentication should not be supported */
+-#undef NETSNMP_DISABLE_MD5
++#define NETSNMP_DISABLE_MD5 1
+ 
+ /* Define if mib loading and parsing code should not be included */
+ #undef NETSNMP_DISABLE_MIB_LOADING
 diff --git a/snmplib/scapi.c b/snmplib/scapi.c
 index 8ad1d70d90..81537d30fe 100644
 --- a/snmplib/scapi.c

@@ -1,11 +1,11 @@
 `net-snmp-v5.9.3-wolfprov-fips.patch` and `net-snmp-v5.8-wolfprov-fips.patch`
 are the FIPS patches for net-snmp `v5.9.3` and `v5.8`, for wolfCrypt FIPS
-v5.2.4 and v7. Apply one, run `autoreconf -ivf`, then configure with
-`--enable-wolfprov-fips`.
+v5.2.4 and v7. Apply one and build as usual; there is no option to set.
 
-- `--enable-wolfprov-fips` turns MD5 authentication and DES privacy off at
-  compile time, like `--disable-md5 --disable-des`, so the build links no
-  `MD5_*` or `DES_*` function.
+- MD5 authentication and DES privacy are always off, as with
+  `--disable-md5 --disable-des`, so the build links no `MD5_*` or `DES_*`
+  function. The patch sets this in `configure.d` and in
+  `net-snmp-config.h.in`, so it holds with or without `autoreconf`.
 - `snmplib/scapi.c` (v5.8 only): builds with DES off, as upstream fixed
   after v5.8.
 - New tests `T0261snmpv3getSHA256AES_simple` (SHA-256 authentication, AES
