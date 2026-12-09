@@ -1,5 +1,47 @@
+diff --git a/hostapd/Makefile b/hostapd/Makefile
+index ca4439234..449c553b4 100644
+--- a/hostapd/Makefile
++++ b/hostapd/Makefile
+@@ -729,6 +729,7 @@ endif
+ 
+ ifeq ($(CONFIG_TLS), openssl)
+ CFLAGS += -DCRYPTO_RSA_OAEP_SHA256
++CFLAGS += -DCRYPTO_DRBG_RANDOM
+ CONFIG_CRYPTO=openssl
+ ifdef TLS_FUNCS
+ OBJS += ../src/crypto/tls_openssl.o
+diff --git a/src/common/dpp_backup.c b/src/common/dpp_backup.c
+index fb3f776d2..74637e3e5 100644
+--- a/src/common/dpp_backup.c
++++ b/src/common/dpp_backup.c
+@@ -11,6 +11,7 @@
+ #include "utils/common.h"
+ #include "crypto/aes.h"
+ #include "crypto/aes_siv.h"
++#include "crypto/random.h"
+ #include "tls/asn1.h"
+ #include "dpp.h"
+ #include "dpp_i.h"
+@@ -272,7 +273,7 @@ dpp_build_pw_recipient_info(struct dpp_authentication *auth, size_t hash_len,
+ 	int res;
+ 
+ 	salt = wpabuf_alloc(64);
+-	if (!salt || os_get_random(wpabuf_put(salt, 64), 64) < 0)
++	if (!salt || random_get_bytes(wpabuf_put(salt, 64), 64) < 0)
+ 		goto fail;
+ 	wpa_hexdump_buf(MSG_DEBUG, "DPP: PBKDF2 salt", salt);
+ 
+@@ -438,7 +439,7 @@ static struct wpabuf * dpp_gen_random(size_t len)
+ 	struct wpabuf *key;
+ 
+ 	key = wpabuf_alloc(len);
+-	if (!key || os_get_random(wpabuf_put(key, len), len) < 0) {
++	if (!key || random_get_bytes(wpabuf_put(key, len), len) < 0) {
+ 		wpabuf_free(key);
+ 		key = NULL;
+ 	}
 diff --git a/src/crypto/crypto_openssl.c b/src/crypto/crypto_openssl.c
-index 2d8ff60..5c158d3 100644
+index 2d8ff60aa..67df57540 100644
 --- a/src/crypto/crypto_openssl.c
 +++ b/src/crypto/crypto_openssl.c
 @@ -190,13 +190,24 @@ static int EC_GROUP_get_curve(const EC_GROUP *group, BIGNUM *p, BIGNUM *a,
@@ -28,8 +70,88 @@ index 2d8ff60..5c158d3 100644
  #endif /* OpenSSL version >= 3.0 */
  }
  
+@@ -742,7 +753,7 @@ int crypto_dh_init(u8 generator, const u8 *prime, size_t prime_len, u8 *privkey,
+ {
+ 	size_t pubkey_len, pad;
+ 
+-	if (os_get_random(privkey, prime_len) < 0)
++	if (crypto_get_random(privkey, prime_len) < 0)
+ 		return -1;
+ 	if (os_memcmp(privkey, prime, prime_len) > 0) {
+ 		/* Make sure private value is smaller than prime */
+diff --git a/src/crypto/random.c b/src/crypto/random.c
+index 548b60dba..715cea3fb 100644
+--- a/src/crypto/random.c
++++ b/src/crypto/random.c
+@@ -101,6 +101,7 @@ static void random_mix_pool(const void *buf, size_t len)
+ }
+ 
+ 
++#ifndef CRYPTO_DRBG_RANDOM
+ static void random_extract(u8 *out)
+ {
+ 	unsigned int i;
+@@ -126,6 +127,7 @@ static void random_extract(u8 *out)
+ 	hash_ptr[0] ^= hash_ptr[4];
+ 	os_memcpy(out, hash, EXTRACT_LEN);
+ }
++#endif /* CRYPTO_DRBG_RANDOM */
+ 
+ 
+ void random_add_randomness(const void *buf, size_t len)
+@@ -158,6 +160,25 @@ void random_add_randomness(const void *buf, size_t len)
+ 
+ int random_get_bytes(void *buf, size_t len)
+ {
++#ifdef CRYPTO_DRBG_RANDOM
++	wpa_printf(MSG_MSGDUMP, "Get randomness: len=%u entropy=%u",
++		   (unsigned int) len, entropy);
++
++	/* Keys and nonces come only from the crypto module's DRBG */
++	if (crypto_get_random(buf, len) < 0) {
++		wpa_printf(MSG_ERROR,
++			   "random: Crypto module failed to generate random bytes");
++		return -1;
++	}
++	wpa_hexdump_key(MSG_EXCESSIVE, "random from crypto module", buf, len);
++
++	if (entropy < len)
++		entropy = 0;
++	else
++		entropy -= len;
++
++	return 0;
++#else /* CRYPTO_DRBG_RANDOM */
+ 	int ret;
+ 	u8 *bytes = buf;
+ 	size_t left;
+@@ -213,6 +234,7 @@ int random_get_bytes(void *buf, size_t len)
+ 		entropy -= len;
+ 
+ 	return ret;
++#endif /* CRYPTO_DRBG_RANDOM */
+ }
+ 
+ 
+diff --git a/src/crypto/random.h b/src/crypto/random.h
+index d13e1c492..2c0460c7e 100644
+--- a/src/crypto/random.h
++++ b/src/crypto/random.h
+@@ -13,7 +13,12 @@
+ #define random_init(e) do { } while (0)
+ #define random_deinit() do { } while (0)
+ #define random_add_randomness(b, l) do { } while (0)
++#ifdef CRYPTO_DRBG_RANDOM
++int crypto_get_random(void *buf, size_t len);
++#define random_get_bytes(b, l) crypto_get_random((b), (l))
++#else /* CRYPTO_DRBG_RANDOM */
+ #define random_get_bytes(b, l) os_get_random((b), (l))
++#endif /* CRYPTO_DRBG_RANDOM */
+ #define random_pool_ready() 1
+ #define random_mark_pool_ready() do { } while (0)
+ #else /* CONFIG_NO_RANDOM_POOL */
 diff --git a/tests/hwsim/hostapd.py b/tests/hwsim/hostapd.py
-index ebb2e32..1726f6e 100644
+index ebb2e328a..1726f6e6d 100644
 --- a/tests/hwsim/hostapd.py
 +++ b/tests/hwsim/hostapd.py
 @@ -843,7 +843,15 @@ def wpa_eap_params(ssid=None):
@@ -50,9 +172,48 @@ index ebb2e32..1726f6e 100644
      params["wpa_key_mgmt"] = "WPA-EAP"
      params["rsn_pairwise"] = "CCMP"
 diff --git a/tests/hwsim/test_ap_ciphers.py b/tests/hwsim/test_ap_ciphers.py
-index 5ad3e02..ce45fe9 100644
+index 5ad3e0289..66fd6e48a 100644
 --- a/tests/hwsim/test_ap_ciphers.py
 +++ b/tests/hwsim/test_ap_ciphers.py
+@@ -25,7 +25,7 @@ def check_cipher(dev, ap, cipher, group_cipher=None):
+     if group_cipher and group_cipher not in dev.get_capability("group"):
+         raise HwsimSkip("Cipher %s not supported" % group_cipher)
+     params = {"ssid": "test-wpa2-psk",
+-              "wpa_passphrase": "12345678",
++              "wpa_passphrase": "1234567890abcdef",
+               "wpa": "2",
+               "wpa_key_mgmt": "WPA-PSK",
+               "rsn_pairwise": cipher}
+@@ -34,7 +34,7 @@ def check_cipher(dev, ap, cipher, group_cipher=None):
+     else:
+         group_cipher = cipher
+     hapd = hostapd.add_ap(ap, params)
+-    dev.connect("test-wpa2-psk", psk="12345678",
++    dev.connect("test-wpa2-psk", psk="1234567890abcdef",
+                 pairwise=cipher, group=group_cipher, scan_freq="2412")
+     hapd.wait_sta()
+     hwsim_utils.test_connectivity(dev, hapd)
+@@ -43,7 +43,7 @@ def check_group_mgmt_cipher(dev, ap, cipher, sta_req_cipher=None):
+     if cipher not in dev.get_capability("group_mgmt"):
+         raise HwsimSkip("Cipher %s not supported" % cipher)
+     params = {"ssid": "test-wpa2-psk-pmf",
+-              "wpa_passphrase": "12345678",
++              "wpa_passphrase": "1234567890abcdef",
+               "wpa": "2",
+               "ieee80211w": "2",
+               "wpa_key_mgmt": "WPA-PSK-SHA256",
+@@ -54,9 +54,9 @@ def check_group_mgmt_cipher(dev, ap, cipher, sta_req_cipher=None):
+     Wlantest.setup(hapd)
+     wt = Wlantest()
+     wt.flush()
+-    wt.add_passphrase("12345678")
++    wt.add_passphrase("1234567890abcdef")
+ 
+-    dev.connect("test-wpa2-psk-pmf", psk="12345678", ieee80211w="2",
++    dev.connect("test-wpa2-psk-pmf", psk="1234567890abcdef", ieee80211w="2",
+                 key_mgmt="WPA-PSK-SHA256", group_mgmt=sta_req_cipher,
+                 pairwise="CCMP", group="CCMP", scan_freq="2412")
+     hapd.wait_sta()
 @@ -76,13 +76,6 @@ def check_group_mgmt_cipher(dev, ap, cipher, sta_req_cipher=None):
      if res != group_mgmt:
          raise Exception("Unexpected group mgmt cipher: " + res)
@@ -68,7 +229,7 @@ index 5ad3e02..ce45fe9 100644
  def test_ap_cipher_tkip_countermeasures_ap(dev, apdev):
      """WPA-PSK/TKIP countermeasures (detected by AP)"""
 diff --git a/tests/hwsim/test_ap_eap.py b/tests/hwsim/test_ap_eap.py
-index f8e75b5..cceb247 100644
+index f8e75b5fb..62ede605f 100644
 --- a/tests/hwsim/test_ap_eap.py
 +++ b/tests/hwsim/test_ap_eap.py
 @@ -1882,36 +1882,6 @@ def test_ap_wpa2_eap_ttls_mschap_incorrect_password(dev, apdev):
@@ -163,7 +324,7 @@ index f8e75b5..cceb247 100644
  def test_ap_wpa2_eap_peap_eap_mschapv2_domain(dev, apdev):
      """WPA2-Enterprise connection using EAP-PEAP/EAP-MSCHAPv2 with domain"""
      check_eap_capa(dev[0], "MSCHAPV2")
-@@ -3816,400 +3745,6 @@ def test_ap_wpa2_eap_vendor_test_oom(dev, apdev):
+@@ -3816,22 +3745,8 @@ def test_ap_wpa2_eap_vendor_test_oom(dev, apdev):
              dev[0].request("REMOVE_NETWORK all")
              dev[0].wait_disconnected()
  
@@ -181,508 +342,275 @@ index f8e75b5..cceb247 100644
 -    if res['tls_session_reused'] != '1':
 -        raise Exception("EAP-FAST could not use PAC session ticket")
 -
--def test_ap_wpa2_eap_fast_pac_file(dev, apdev, params):
+ def test_ap_wpa2_eap_fast_pac_file(dev, apdev, params):
 -    """WPA2-Enterprise connection using EAP-FAST/MSCHAPv2 and PAC file"""
--    check_eap_capa(dev[0], "FAST")
--    pac_file = os.path.join(params['logdir'], "fast.pac")
--    pac_file2 = os.path.join(params['logdir'], "fast-bin.pac")
--    params = hostapd.wpa2_eap_params(ssid="test-wpa2-eap")
--    hapd = hostapd.add_ap(apdev[0], params)
--
--    try:
--        eap_connect(dev[0], hapd, "FAST", "user",
--                    anonymous_identity="FAST", password="password",
++    """WPA2-Enterprise connection using EAP-FAST/GTC and PAC file"""
+     check_eap_capa(dev[0], "FAST")
+     pac_file = os.path.join(params['logdir'], "fast.pac")
+     pac_file2 = os.path.join(params['logdir'], "fast-bin.pac")
+@@ -3841,8 +3756,8 @@ def test_ap_wpa2_eap_fast_pac_file(dev, apdev, params):
+     try:
+         eap_connect(dev[0], hapd, "FAST", "user",
+                     anonymous_identity="FAST", password="password",
 -                    ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                    phase1="fast_provisioning=1", pac_file=pac_file)
--        with open(pac_file, "r") as f:
--            data = f.read()
--            if "wpa_supplicant EAP-FAST PAC file - version 1" not in data:
--                raise Exception("PAC file header missing")
--            if "PAC-Key=" not in data:
--                raise Exception("PAC-Key missing from PAC file")
--        dev[0].request("REMOVE_NETWORK all")
--        eap_connect(dev[0], hapd, "FAST", "user",
--                    anonymous_identity="FAST", password="password",
++                    ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                    phase1="fast_provisioning=2", pac_file=pac_file)
+         with open(pac_file, "r") as f:
+             data = f.read()
+             if "wpa_supplicant EAP-FAST PAC file - version 1" not in data:
+@@ -3852,18 +3767,18 @@ def test_ap_wpa2_eap_fast_pac_file(dev, apdev, params):
+         dev[0].request("REMOVE_NETWORK all")
+         eap_connect(dev[0], hapd, "FAST", "user",
+                     anonymous_identity="FAST", password="password",
 -                    ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
--                    pac_file=pac_file)
--
--        eap_connect(dev[1], hapd, "FAST", "user",
--                    anonymous_identity="FAST", password="password",
++                    ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
+                     pac_file=pac_file)
+ 
+         eap_connect(dev[1], hapd, "FAST", "user",
+                     anonymous_identity="FAST", password="password",
 -                    ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                    phase1="fast_provisioning=1 fast_pac_format=binary",
--                    pac_file=pac_file2)
--        dev[1].request("REMOVE_NETWORK all")
--        eap_connect(dev[1], hapd, "FAST", "user",
--                    anonymous_identity="FAST", password="password",
++                    ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                    phase1="fast_provisioning=2 fast_pac_format=binary",
+                     pac_file=pac_file2)
+         dev[1].request("REMOVE_NETWORK all")
+         eap_connect(dev[1], hapd, "FAST", "user",
+                     anonymous_identity="FAST", password="password",
 -                    ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
--                    phase1="fast_pac_format=binary",
--                    pac_file=pac_file2)
--    finally:
--        try:
--            os.remove(pac_file)
--        except:
--            pass
--        try:
--            os.remove(pac_file2)
--        except:
--            pass
--
--def test_ap_wpa2_eap_fast_binary_pac(dev, apdev):
--    """WPA2-Enterprise connection using EAP-FAST and binary PAC format"""
--    check_eap_capa(dev[0], "FAST")
--    params = hostapd.wpa2_eap_params(ssid="test-wpa2-eap")
--    hapd = hostapd.add_ap(apdev[0], params)
--    eap_connect(dev[0], hapd, "FAST", "user",
--                anonymous_identity="FAST", password="password",
++                    ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
+                     phase1="fast_pac_format=binary",
+                     pac_file=pac_file2)
+     finally:
+@@ -3883,8 +3798,8 @@ def test_ap_wpa2_eap_fast_binary_pac(dev, apdev):
+     hapd = hostapd.add_ap(apdev[0], params)
+     eap_connect(dev[0], hapd, "FAST", "user",
+                 anonymous_identity="FAST", password="password",
 -                ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                phase1="fast_provisioning=1 fast_max_pac_list_len=1 fast_pac_format=binary",
--                pac_file="blob://fast_pac_bin")
--    res = eap_reauth(dev[0], "FAST")
--    if res['tls_session_reused'] != '1':
--        raise Exception("EAP-FAST could not use PAC session ticket")
--
--    # Verify fast_max_pac_list_len=0 special case
--    dev[0].request("REMOVE_NETWORK all")
--    dev[0].wait_disconnected()
--    eap_connect(dev[0], hapd, "FAST", "user",
--                anonymous_identity="FAST", password="password",
++                ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                phase1="fast_provisioning=2 fast_max_pac_list_len=1 fast_pac_format=binary",
+                 pac_file="blob://fast_pac_bin")
+     res = eap_reauth(dev[0], "FAST")
+     if res['tls_session_reused'] != '1':
+@@ -3895,8 +3810,8 @@ def test_ap_wpa2_eap_fast_binary_pac(dev, apdev):
+     dev[0].wait_disconnected()
+     eap_connect(dev[0], hapd, "FAST", "user",
+                 anonymous_identity="FAST", password="password",
 -                ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                phase1="fast_provisioning=1 fast_max_pac_list_len=0 fast_pac_format=binary",
--                pac_file="blob://fast_pac_bin")
--
--def test_ap_wpa2_eap_fast_missing_pac_config(dev, apdev):
--    """WPA2-Enterprise connection using EAP-FAST and missing PAC config"""
--    check_eap_capa(dev[0], "FAST")
--    params = hostapd.wpa2_eap_params(ssid="test-wpa2-eap")
--    hostapd.add_ap(apdev[0], params)
--
--    dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
--                   identity="user", anonymous_identity="FAST",
--                   password="password",
--                   ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
--                   pac_file="blob://fast_pac_not_in_use",
--                   wait_connect=False, scan_freq="2412")
--    ev = dev[0].wait_event(["CTRL-EVENT-EAP-FAILURE"])
--    if ev is None:
--        raise Exception("Timeout on EAP failure report")
--    dev[0].request("REMOVE_NETWORK all")
--
--    dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
--                   identity="user", anonymous_identity="FAST",
--                   password="password",
--                   ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
--                   wait_connect=False, scan_freq="2412")
--    ev = dev[0].wait_event(["CTRL-EVENT-EAP-FAILURE"])
--    if ev is None:
--        raise Exception("Timeout on EAP failure report")
--
--def test_ap_wpa2_eap_fast_binary_pac_errors(dev, apdev):
--    """EAP-FAST and binary PAC errors"""
--    check_eap_capa(dev[0], "FAST")
--    params = hostapd.wpa2_eap_params(ssid="test-wpa2-eap")
--    hapd = hostapd.add_ap(apdev[0], params)
--
--    tests = [(1, "=eap_fast_save_pac_bin"),
--             (1, "eap_fast_write_pac"),
--             (2, "eap_fast_write_pac"),]
--    for count, func in tests:
--        if "OK" not in dev[0].request("SET blob fast_pac_bin_errors "):
--            raise Exception("Could not set blob")
--
--        with alloc_fail(dev[0], count, func):
--            eap_connect(dev[0], hapd, "FAST", "user",
--                        anonymous_identity="FAST", password="password",
++                ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                phase1="fast_provisioning=2 fast_max_pac_list_len=0 fast_pac_format=binary",
+                 pac_file="blob://fast_pac_bin")
+ 
+ def test_ap_wpa2_eap_fast_missing_pac_config(dev, apdev):
+@@ -3941,8 +3856,8 @@ def test_ap_wpa2_eap_fast_binary_pac_errors(dev, apdev):
+         with alloc_fail(dev[0], count, func):
+             eap_connect(dev[0], hapd, "FAST", "user",
+                         anonymous_identity="FAST", password="password",
 -                        ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                        phase1="fast_provisioning=1 fast_pac_format=binary",
--                        pac_file="blob://fast_pac_bin_errors")
--            dev[0].request("REMOVE_NETWORK all")
--            dev[0].wait_disconnected()
--
--    tests = ["00", "000000000000", "6ae4920c0001",
--             "6ae4920c000000",
--             "6ae4920c0000" + "0000" + 32*"00" + "ffff" + "0000",
--             "6ae4920c0000" + "0000" + 32*"00" + "0001" + "0000",
--             "6ae4920c0000" + "0000" + 32*"00" + "0000" + "0001",
--             "6ae4920c0000" + "0000" + 32*"00" + "0000" + "0008" + "00040000" + "0007000100"]
--    for t in tests:
--        if "OK" not in dev[0].request("SET blob fast_pac_bin_errors " + t):
--            raise Exception("Could not set blob")
--
--        dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
--                       identity="user", anonymous_identity="FAST",
--                       password="password",
++                        ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                        phase1="fast_provisioning=2 fast_pac_format=binary",
+                         pac_file="blob://fast_pac_bin_errors")
+             dev[0].request("REMOVE_NETWORK all")
+             dev[0].wait_disconnected()
+@@ -3960,8 +3875,8 @@ def test_ap_wpa2_eap_fast_binary_pac_errors(dev, apdev):
+         dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
+                        identity="user", anonymous_identity="FAST",
+                        password="password",
 -                       ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                       phase1="fast_provisioning=1 fast_pac_format=binary",
--                       pac_file="blob://fast_pac_bin_errors",
--                       scan_freq="2412", wait_connect=False)
--        ev = dev[0].wait_event(["EAP: Failed to initialize EAP method"],
--                               timeout=5)
--        if ev is None:
--            raise Exception("Failure not reported")
--        dev[0].request("REMOVE_NETWORK all")
--        dev[0].wait_disconnected()
--
--    pac = "6ae4920c0000" + "0000" + 32*"00" + "0000" + "0000"
--    tests = [(1, "eap_fast_load_pac_bin"),
--             (2, "eap_fast_load_pac_bin"),
--             (3, "eap_fast_load_pac_bin")]
--    for count, func in tests:
--        if "OK" not in dev[0].request("SET blob fast_pac_bin_errors " + pac):
--            raise Exception("Could not set blob")
--
--        with alloc_fail(dev[0], count, func):
--            dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
--                           identity="user", anonymous_identity="FAST",
--                           password="password",
++                       ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                       phase1="fast_provisioning=2 fast_pac_format=binary",
+                        pac_file="blob://fast_pac_bin_errors",
+                        scan_freq="2412", wait_connect=False)
+         ev = dev[0].wait_event(["EAP: Failed to initialize EAP method"],
+@@ -3983,8 +3898,8 @@ def test_ap_wpa2_eap_fast_binary_pac_errors(dev, apdev):
+             dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
+                            identity="user", anonymous_identity="FAST",
+                            password="password",
 -                           ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                           phase1="fast_provisioning=1 fast_pac_format=binary",
--                           pac_file="blob://fast_pac_bin_errors",
--                           scan_freq="2412", wait_connect=False)
--            ev = dev[0].wait_event(["EAP: Failed to initialize EAP method"],
--                                   timeout=5)
--            if ev is None:
--                raise Exception("Failure not reported")
--            dev[0].request("REMOVE_NETWORK all")
--            dev[0].wait_disconnected()
--
--    pac = "6ae4920c0000" + "0000" + 32*"00" + "0000" + "0005" + "0011223344"
--    if "OK" not in dev[0].request("SET blob fast_pac_bin_errors " + pac):
--        raise Exception("Could not set blob")
--
--    eap_connect(dev[0], hapd, "FAST", "user",
--                anonymous_identity="FAST", password="password",
++                           ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                           phase1="fast_provisioning=2 fast_pac_format=binary",
+                            pac_file="blob://fast_pac_bin_errors",
+                            scan_freq="2412", wait_connect=False)
+             ev = dev[0].wait_event(["EAP: Failed to initialize EAP method"],
+@@ -4000,8 +3915,8 @@ def test_ap_wpa2_eap_fast_binary_pac_errors(dev, apdev):
+ 
+     eap_connect(dev[0], hapd, "FAST", "user",
+                 anonymous_identity="FAST", password="password",
 -                ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                phase1="fast_provisioning=1 fast_pac_format=binary",
--                pac_file="blob://fast_pac_bin_errors")
--    dev[0].request("REMOVE_NETWORK all")
--    dev[0].wait_disconnected()
--
--    pac = "6ae4920c0000" + "0000" + 32*"00" + "0000" + "0009" + "00040000" + "0007000100"
--    tests = [(1, "eap_fast_pac_get_a_id"),
--             (2, "eap_fast_pac_get_a_id")]
--    for count, func in tests:
--        if "OK" not in dev[0].request("SET blob fast_pac_bin_errors " + pac):
--            raise Exception("Could not set blob")
--        with alloc_fail(dev[0], count, func):
--            eap_connect(dev[0], hapd, "FAST", "user",
--                        anonymous_identity="FAST", password="password",
++                ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                phase1="fast_provisioning=2 fast_pac_format=binary",
+                 pac_file="blob://fast_pac_bin_errors")
+     dev[0].request("REMOVE_NETWORK all")
+     dev[0].wait_disconnected()
+@@ -4015,8 +3930,8 @@ def test_ap_wpa2_eap_fast_binary_pac_errors(dev, apdev):
+         with alloc_fail(dev[0], count, func):
+             eap_connect(dev[0], hapd, "FAST", "user",
+                         anonymous_identity="FAST", password="password",
 -                        ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                        phase1="fast_provisioning=1 fast_pac_format=binary",
--                        pac_file="blob://fast_pac_bin_errors")
--            dev[0].request("REMOVE_NETWORK all")
--            dev[0].wait_disconnected()
--
--def test_ap_wpa2_eap_fast_text_pac_errors(dev, apdev):
--    """EAP-FAST and text PAC errors"""
--    check_eap_capa(dev[0], "FAST")
--    params = hostapd.wpa2_eap_params(ssid="test-wpa2-eap")
--    hostapd.add_ap(apdev[0], params)
--
--    tests = [(1, "eap_fast_parse_hex;eap_fast_parse_pac_key"),
--             (1, "eap_fast_parse_hex;eap_fast_parse_pac_opaque"),
--             (1, "eap_fast_parse_hex;eap_fast_parse_a_id"),
--             (1, "eap_fast_parse_start"),
--             (1, "eap_fast_save_pac")]
--    for count, func in tests:
--        dev[0].request("FLUSH")
--        if "OK" not in dev[0].request("SET blob fast_pac_text_errors "):
--            raise Exception("Could not set blob")
--
--        with alloc_fail(dev[0], count, func):
--            dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
--                           identity="user", anonymous_identity="FAST",
--                           password="password",
++                        ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                        phase1="fast_provisioning=2 fast_pac_format=binary",
+                         pac_file="blob://fast_pac_bin_errors")
+             dev[0].request("REMOVE_NETWORK all")
+             dev[0].wait_disconnected()
+@@ -4037,12 +3952,25 @@ def test_ap_wpa2_eap_fast_text_pac_errors(dev, apdev):
+         if "OK" not in dev[0].request("SET blob fast_pac_text_errors "):
+             raise Exception("Could not set blob")
+ 
++        if "parse" in func:
++            # Authenticated provisioning does not reconnect, so store a PAC
++            # for the next connection to parse
++            dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
++                           identity="user", anonymous_identity="FAST",
++                           password="password",
++                           ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                           phase1="fast_provisioning=2",
++                           pac_file="blob://fast_pac_text_errors",
++                           scan_freq="2412")
++            dev[0].request("REMOVE_NETWORK all")
++            dev[0].wait_disconnected()
++
+         with alloc_fail(dev[0], count, func):
+             dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
+                            identity="user", anonymous_identity="FAST",
+                            password="password",
 -                           ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                           phase1="fast_provisioning=1",
--                           pac_file="blob://fast_pac_text_errors",
--                           scan_freq="2412", wait_connect=False)
--            wait_fail_trigger(dev[0], "GET_ALLOC_FAIL")
--            dev[0].request("REMOVE_NETWORK all")
--            dev[0].wait_disconnected()
--
--    pac = "wpa_supplicant EAP-FAST PAC file - version 1\n"
--    pac += "START\n"
--    pac += "PAC-Type\n"
--    pac += "END\n"
--    if "OK" not in dev[0].request("SET blob fast_pac_text_errors " + binascii.hexlify(pac.encode()).decode()):
--        raise Exception("Could not set blob")
--
--    dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
--                   identity="user", anonymous_identity="FAST",
--                   password="password",
++                           ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                           phase1="fast_provisioning=2",
+                            pac_file="blob://fast_pac_text_errors",
+                            scan_freq="2412", wait_connect=False)
+             wait_fail_trigger(dev[0], "GET_ALLOC_FAIL")
+@@ -4059,8 +3987,8 @@ def test_ap_wpa2_eap_fast_text_pac_errors(dev, apdev):
+     dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
+                    identity="user", anonymous_identity="FAST",
+                    password="password",
 -                   ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                   phase1="fast_provisioning=1",
--                   pac_file="blob://fast_pac_text_errors",
--                   scan_freq="2412", wait_connect=False)
--    ev = dev[0].wait_event(["EAP: Failed to initialize EAP method"], timeout=5)
--    if ev is None:
--        raise Exception("Failure not reported")
--    dev[0].request("REMOVE_NETWORK all")
--    dev[0].wait_disconnected()
--
--    dev[0].request("FLUSH")
--    if "OK" not in dev[0].request("SET blob fast_pac_text_errors "):
--        raise Exception("Could not set blob")
--
--    with alloc_fail(dev[0], 1, "eap_fast_add_pac_data"):
--        for i in range(3):
--            params = int_eap_server_params()
--            params['ssid'] = "test-wpa2-eap-2"
--            params['pac_opaque_encr_key'] = "000102030405060708090a0b0c0dff%02x" % i
--            params['eap_fast_a_id'] = "101112131415161718191a1b1c1dff%02x" % i
--            params['eap_fast_a_id_info'] = "test server %d" % i
--
--            hapd2 = hostapd.add_ap(apdev[1], params)
--
--            dev[0].connect("test-wpa2-eap-2", key_mgmt="WPA-EAP", eap="FAST",
--                           identity="user", anonymous_identity="FAST",
--                           password="password",
++                   ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                   phase1="fast_provisioning=2",
+                    pac_file="blob://fast_pac_text_errors",
+                    scan_freq="2412", wait_connect=False)
+     ev = dev[0].wait_event(["EAP: Failed to initialize EAP method"], timeout=5)
+@@ -4086,8 +4014,8 @@ def test_ap_wpa2_eap_fast_text_pac_errors(dev, apdev):
+             dev[0].connect("test-wpa2-eap-2", key_mgmt="WPA-EAP", eap="FAST",
+                            identity="user", anonymous_identity="FAST",
+                            password="password",
 -                           ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                           phase1="fast_provisioning=1",
--                           pac_file="blob://fast_pac_text_errors",
--                           scan_freq="2412", wait_connect=False)
--            dev[0].wait_connected()
--            dev[0].request("REMOVE_NETWORK all")
--            dev[0].wait_disconnected()
--
--            hapd2.disable()
--
--def test_ap_wpa2_eap_fast_pac_truncate(dev, apdev):
--    """EAP-FAST and PAC list truncation"""
--    check_eap_capa(dev[0], "FAST")
--    if "OK" not in dev[0].request("SET blob fast_pac_truncate "):
--        raise Exception("Could not set blob")
--    for i in range(5):
--        params = int_eap_server_params()
--        params['pac_opaque_encr_key'] = "000102030405060708090a0b0c0dff%02x" % i
--        params['eap_fast_a_id'] = "101112131415161718191a1b1c1dff%02x" % i
--        params['eap_fast_a_id_info'] = "test server %d" % i
--        hapd = hostapd.add_ap(apdev[0], params)
--
--        dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
--                       identity="user", anonymous_identity="FAST",
--                       password="password",
++                           ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                           phase1="fast_provisioning=2",
+                            pac_file="blob://fast_pac_text_errors",
+                            scan_freq="2412", wait_connect=False)
+             dev[0].wait_connected()
+@@ -4111,8 +4039,8 @@ def test_ap_wpa2_eap_fast_pac_truncate(dev, apdev):
+         dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
+                        identity="user", anonymous_identity="FAST",
+                        password="password",
 -                       ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                       phase1="fast_provisioning=1 fast_max_pac_list_len=2",
--                       pac_file="blob://fast_pac_truncate",
--                       scan_freq="2412", wait_connect=False)
--        dev[0].wait_connected()
--        dev[0].request("REMOVE_NETWORK all")
--        dev[0].wait_disconnected()
--
--        hapd.disable()
--
--def test_ap_wpa2_eap_fast_pac_refresh(dev, apdev):
--    """EAP-FAST and PAC refresh"""
--    check_eap_capa(dev[0], "FAST")
--    if "OK" not in dev[0].request("SET blob fast_pac_refresh "):
--        raise Exception("Could not set blob")
--    for i in range(2):
--        params = int_eap_server_params()
--        params['pac_opaque_encr_key'] = "000102030405060708090a0b0c0dff%02x" % i
--        params['eap_fast_a_id'] = "101112131415161718191a1b1c1dff%02x" % i
--        params['eap_fast_a_id_info'] = "test server %d" % i
--        params['pac_key_refresh_time'] = "1"
--        params['pac_key_lifetime'] = "10"
--        hapd = hostapd.add_ap(apdev[0], params)
--
--        dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
--                       identity="user", anonymous_identity="FAST",
--                       password="password",
++                       ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                       phase1="fast_provisioning=2 fast_max_pac_list_len=2",
+                        pac_file="blob://fast_pac_truncate",
+                        scan_freq="2412", wait_connect=False)
+         dev[0].wait_connected()
+@@ -4138,8 +4066,8 @@ def test_ap_wpa2_eap_fast_pac_refresh(dev, apdev):
+         dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
+                        identity="user", anonymous_identity="FAST",
+                        password="password",
 -                       ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                       phase1="fast_provisioning=1",
--                       pac_file="blob://fast_pac_refresh",
--                       scan_freq="2412", wait_connect=False)
--        dev[0].wait_connected()
--        dev[0].request("REMOVE_NETWORK all")
--        dev[0].wait_disconnected()
--
--        hapd.disable()
--
--    for i in range(2):
--        params = int_eap_server_params()
--        params['pac_opaque_encr_key'] = "000102030405060708090a0b0c0dff%02x" % i
--        params['eap_fast_a_id'] = "101112131415161718191a1b1c1dff%02x" % i
--        params['eap_fast_a_id_info'] = "test server %d" % i
--        params['pac_key_refresh_time'] = "10"
--        params['pac_key_lifetime'] = "10"
--        hapd = hostapd.add_ap(apdev[0], params)
--
--        dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
--                       identity="user", anonymous_identity="FAST",
--                       password="password",
++                       ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                       phase1="fast_provisioning=2",
+                        pac_file="blob://fast_pac_refresh",
+                        scan_freq="2412", wait_connect=False)
+         dev[0].wait_connected()
+@@ -4160,8 +4088,8 @@ def test_ap_wpa2_eap_fast_pac_refresh(dev, apdev):
+         dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
+                        identity="user", anonymous_identity="FAST",
+                        password="password",
 -                       ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                       phase1="fast_provisioning=1",
--                       pac_file="blob://fast_pac_refresh",
--                       scan_freq="2412", wait_connect=False)
--        dev[0].wait_connected()
--        dev[0].request("REMOVE_NETWORK all")
--        dev[0].wait_disconnected()
--
--        hapd.disable()
--
--def test_ap_wpa2_eap_fast_pac_lifetime(dev, apdev):
--    """EAP-FAST and PAC lifetime"""
--    check_eap_capa(dev[0], "FAST")
--    if "OK" not in dev[0].request("SET blob fast_pac_refresh "):
--        raise Exception("Could not set blob")
--
--    i = 0
--    params = int_eap_server_params()
--    params['pac_opaque_encr_key'] = "000102030405060708090a0b0c0dff%02x" % i
--    params['eap_fast_a_id'] = "101112131415161718191a1b1c1dff%02x" % i
--    params['eap_fast_a_id_info'] = "test server %d" % i
--    params['pac_key_refresh_time'] = "0"
--    params['pac_key_lifetime'] = "2"
--    hapd = hostapd.add_ap(apdev[0], params)
--
--    id = dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
--                        identity="user", anonymous_identity="FAST",
--                        password="password",
++                       ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                       phase1="fast_provisioning=2",
+                        pac_file="blob://fast_pac_refresh",
+                        scan_freq="2412", wait_connect=False)
+         dev[0].wait_connected()
+@@ -4188,7 +4116,7 @@ def test_ap_wpa2_eap_fast_pac_lifetime(dev, apdev):
+     id = dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
+                         identity="user", anonymous_identity="FAST",
+                         password="password",
 -                        ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
--                        phase1="fast_provisioning=2",
--                        pac_file="blob://fast_pac_refresh",
--                        scan_freq="2412", wait_connect=False)
--    dev[0].wait_connected()
--    dev[0].request("DISCONNECT")
--    dev[0].wait_disconnected()
--
--    time.sleep(3)
--    dev[0].request("PMKSA_FLUSH")
--    dev[0].request("RECONNECT")
--    ev = dev[0].wait_event(["CTRL-EVENT-EAP-FAILURE"], timeout=10)
--    if ev is None:
--        raise Exception("No EAP-Failure seen after expired PAC")
--    dev[0].request("DISCONNECT")
--    dev[0].wait_disconnected()
--
--    dev[0].select_network(id)
--    dev[0].wait_connected()
--    dev[0].request("REMOVE_NETWORK all")
--    dev[0].wait_disconnected()
--
- def test_ap_wpa2_eap_fast_gtc_auth_prov(dev, apdev):
-     """WPA2-Enterprise connection using EAP-FAST/GTC and authenticated provisioning"""
-     check_eap_capa(dev[0], "FAST")
-@@ -4271,32 +3806,6 @@ def test_ap_wpa2_eap_fast_prf_oom(dev, apdev):
-             raise Exception("EAP failure not reported")
++                        ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
+                         phase1="fast_provisioning=2",
+                         pac_file="blob://fast_pac_refresh",
+                         scan_freq="2412", wait_connect=False)
+@@ -4272,7 +4200,7 @@ def test_ap_wpa2_eap_fast_prf_oom(dev, apdev):
      dev[0].request("DISCONNECT")
  
--def test_ap_wpa2_eap_fast_server_oom(dev, apdev):
+ def test_ap_wpa2_eap_fast_server_oom(dev, apdev):
 -    """EAP-FAST/MSCHAPv2 and server OOM"""
--    check_eap_capa(dev[0], "FAST")
--
--    params = int_eap_server_params()
--    params['dh_file'] = 'auth_serv/dh.conf'
--    params['pac_opaque_encr_key'] = '000102030405060708090a0b0c0d0e0f'
--    params['eap_fast_a_id'] = '1011'
--    params['eap_fast_a_id_info'] = 'another test server'
--    hapd = hostapd.add_ap(apdev[0], params)
--
--    with alloc_fail(hapd, 1, "tls_session_ticket_ext_cb"):
--        id = eap_connect(dev[0], hapd, "FAST", "user",
--                         anonymous_identity="FAST", password="password",
++    """EAP-FAST/GTC and server OOM"""
+     check_eap_capa(dev[0], "FAST")
+ 
+     params = int_eap_server_params()
+@@ -4282,17 +4210,22 @@ def test_ap_wpa2_eap_fast_server_oom(dev, apdev):
+     params['eap_fast_a_id_info'] = 'another test server'
+     hapd = hostapd.add_ap(apdev[0], params)
+ 
++    # Authenticated provisioning does not reconnect, so get a PAC before the
++    # connection that is expected to fail
++    eap_connect(dev[0], hapd, "FAST", "user",
++                anonymous_identity="FAST", password="password",
++                ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                phase1="fast_provisioning=2", pac_file="blob://fast_pac")
++    dev[0].request("REMOVE_NETWORK all")
++    dev[0].wait_disconnected()
++
+     with alloc_fail(hapd, 1, "tls_session_ticket_ext_cb"):
+         id = eap_connect(dev[0], hapd, "FAST", "user",
+                          anonymous_identity="FAST", password="password",
 -                         ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
 -                         phase1="fast_provisioning=1",
--                         pac_file="blob://fast_pac",
--                         expect_failure=True)
++                         ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
++                         phase1="fast_provisioning=2",
+                          pac_file="blob://fast_pac",
+                          expect_failure=True)
 -        ev = dev[0].wait_event(["CTRL-EVENT-EAP-FAILURE"], timeout=10)
 -        if ev is None:
 -            raise Exception("No EAP failure reported")
 -        dev[0].wait_disconnected()
--        dev[0].request("DISCONNECT")
--
--    dev[0].select_network(id, freq="2412")
--
- def test_ap_wpa2_eap_fast_cipher_suites(dev, apdev):
-     """EAP-FAST and different TLS cipher suites"""
-     check_eap_capa(dev[0], "FAST")
-@@ -4350,131 +3859,6 @@ def test_ap_wpa2_eap_fast_cipher_suites(dev, apdev):
-         if res != cipher:
+         dev[0].request("DISCONNECT")
+ 
+     dev[0].select_network(id, freq="2412")
+@@ -4351,7 +4284,7 @@ def test_ap_wpa2_eap_fast_cipher_suites(dev, apdev):
              raise Exception("Unexpected TLS cipher info (configured %s): %s" % (cipher, res))
  
--def test_ap_wpa2_eap_fast_prov(dev, apdev):
+ def test_ap_wpa2_eap_fast_prov(dev, apdev):
 -    """EAP-FAST and provisioning options"""
--    check_eap_capa(dev[0], "FAST")
--    if "OK" not in dev[0].request("SET blob fast_pac_prov "):
--        raise Exception("Could not set blob")
--
--    i = 100
--    params = int_eap_server_params()
--    params['disable_pmksa_caching'] = '1'
--    params['pac_opaque_encr_key'] = "000102030405060708090a0b0c0dff%02x" % i
--    params['eap_fast_a_id'] = "101112131415161718191a1b1c1dff%02x" % i
--    params['eap_fast_a_id_info'] = "test server %d" % i
--    params['eap_fast_prov'] = "0"
--    hapd = hostapd.add_ap(apdev[0], params)
--
--    logger.info("Provisioning attempt while server has provisioning disabled")
--    id = dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
--                        identity="user", anonymous_identity="FAST",
--                        password="password",
++    """EAP-FAST and authenticated provisioning options"""
+     check_eap_capa(dev[0], "FAST")
+     if "OK" not in dev[0].request("SET blob fast_pac_prov "):
+         raise Exception("Could not set blob")
+@@ -4369,7 +4302,7 @@ def test_ap_wpa2_eap_fast_prov(dev, apdev):
+     id = dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
+                         identity="user", anonymous_identity="FAST",
+                         password="password",
 -                        ca_cert="auth_serv/ca.pem", phase2="auth=MSCHAPV2",
--                        phase1="fast_provisioning=2",
--                        pac_file="blob://fast_pac_prov",
--                        scan_freq="2412", wait_connect=False)
--    ev = dev[0].wait_event(["CTRL-EVENT-EAP-STATUS status='completion'"],
--                           timeout=15)
--    if ev is None:
--        raise Exception("EAP result not reported")
--    if "parameter='failure'" not in ev:
--        raise Exception("Unexpected EAP result: " + ev)
--    dev[0].wait_disconnected()
--    dev[0].request("DISCONNECT")
--    dev[0].dump_monitor()
--
--    hapd.disable()
--    logger.info("Authenticated provisioning")
--    hapd.set("eap_fast_prov", "2")
--    hapd.enable()
--
--    dev[0].select_network(id, freq="2412")
--    ev = dev[0].wait_event(["CTRL-EVENT-EAP-STATUS status='completion'"],
--                           timeout=15)
--    if ev is None:
--        raise Exception("EAP result not reported")
--    if "parameter='success'" not in ev:
--        raise Exception("Unexpected EAP result: " + ev)
--    dev[0].wait_connected()
--    dev[0].request("DISCONNECT")
--    dev[0].wait_disconnected()
--    dev[0].dump_monitor()
--
--    hapd.disable()
--    logger.info("Provisioning disabled - using previously provisioned PAC")
--    hapd.set("eap_fast_prov", "0")
--    hapd.enable()
--
--    dev[0].select_network(id, freq="2412")
--    ev = dev[0].wait_event(["CTRL-EVENT-EAP-STATUS status='completion'"],
--                           timeout=15)
--    if ev is None:
--        raise Exception("EAP result not reported")
--    if "parameter='success'" not in ev:
--        raise Exception("Unexpected EAP result: " + ev)
--    dev[0].wait_connected()
--    dev[0].request("DISCONNECT")
--    dev[0].wait_disconnected()
--    dev[0].dump_monitor()
--
--    logger.info("Drop PAC and verify connection failure")
--    if "OK" not in dev[0].request("SET blob fast_pac_prov "):
--        raise Exception("Could not set blob")
--
--    dev[0].select_network(id, freq="2412")
--    ev = dev[0].wait_event(["CTRL-EVENT-EAP-STATUS status='completion'"],
--                           timeout=15)
--    if ev is None:
--        raise Exception("EAP result not reported")
--    if "parameter='failure'" not in ev:
--        raise Exception("Unexpected EAP result: " + ev)
--    dev[0].wait_disconnected()
--    dev[0].request("DISCONNECT")
--    dev[0].dump_monitor()
--
++                        ca_cert="auth_serv/ca.pem", phase2="auth=GTC",
+                         phase1="fast_provisioning=2",
+                         pac_file="blob://fast_pac_prov",
+                         scan_freq="2412", wait_connect=False)
+@@ -4432,48 +4365,6 @@ def test_ap_wpa2_eap_fast_prov(dev, apdev):
+     dev[0].request("DISCONNECT")
+     dev[0].dump_monitor()
+ 
 -    hapd.disable()
 -    logger.info("Anonymous provisioning")
 -    hapd.set("eap_fast_prov", "1")
@@ -725,72 +653,34 @@ index f8e75b5..cceb247 100644
 -    dev[0].request("DISCONNECT")
 -    dev[0].wait_disconnected()
 -    dev[0].dump_monitor()
--
+ 
  def test_ap_wpa2_eap_fast_eap_vendor(dev, apdev):
      """WPA2-Enterprise connection using EAP-FAST/EAP-vendor"""
-     check_eap_capa(dev[0], "FAST")
 diff --git a/tests/hwsim/test_ap_psk.py b/tests/hwsim/test_ap_psk.py
-index 9655093..b452abe 100644
+index 96550930d..f0d5d1ee6 100644
 --- a/tests/hwsim/test_ap_psk.py
 +++ b/tests/hwsim/test_ap_psk.py
-@@ -35,27 +35,6 @@ def check_mib(dev, vals):
-             raise Exception("Unexpected {} = {} (expected {})".format(v[0], mib[v[0]], v[1]))
- 
- @remote_compatible
--def test_ap_wpa2_psk(dev, apdev):
--    """WPA2-PSK AP with PSK instead of passphrase"""
--    ssid = "test-wpa2-psk"
+@@ -38,8 +38,8 @@ def check_mib(dev, vals):
+ def test_ap_wpa2_psk(dev, apdev):
+     """WPA2-PSK AP with PSK instead of passphrase"""
+     ssid = "test-wpa2-psk"
 -    passphrase = 'qwertyuiop'
 -    psk = '602e323e077bc63bd80307ef4745b754b0ae0a925c2638ecd13a794b9527b9e6'
--    params = hostapd.wpa2_params(ssid=ssid)
--    params['wpa_psk'] = psk
--    hapd = hostapd.add_ap(apdev[0], params)
--    key_mgmt = hapd.get_config()['key_mgmt']
--    if key_mgmt.split(' ')[0] != "WPA-PSK":
--        raise Exception("Unexpected GET_CONFIG(key_mgmt): " + key_mgmt)
--    dev[0].connect(ssid, raw_psk=psk, scan_freq="2412")
--    dev[1].connect(ssid, psk=passphrase, scan_freq="2412")
--
--    sig = dev[0].request("SIGNAL_POLL").splitlines()
--    pkt = dev[0].request("PKTCNT_POLL").splitlines()
--    if "FREQUENCY=2412" not in sig:
--        raise Exception("Unexpected SIGNAL_POLL value: " + str(sig))
--    if "TXBAD=0" not in pkt:
--        raise Exception("Unexpected TXBAD value: " + str(pkt))
--
- def test_ap_wpa2_psk_file(dev, apdev):
-     """WPA2-PSK AP with PSK from a file"""
++    passphrase = 'qwertyuiopasdfgh'
++    psk = '545f631dc627e365015ae15850f60fbccb19f08faee13593e1e3b9aeedf88237'
+     params = hostapd.wpa2_params(ssid=ssid)
+     params['wpa_psk'] = psk
+     hapd = hostapd.add_ap(apdev[0], params)
+@@ -215,7 +215,7 @@ def _test_ap_wpa2_psk_mem(dev, apdev):
+ def test_ap_wpa2_ptk_rekey(dev, apdev):
+     """WPA2-PSK AP and PTK rekey enforced by station"""
      ssid = "test-wpa2-psk"
-@@ -211,28 +190,6 @@ def _test_ap_wpa2_psk_mem(dev, apdev):
-     dev[1].request("CTRL-RSP-PSK_PASSPHRASE-" + id + ':' + psk)
-     dev[1].wait_connected(timeout=10)
- 
--@remote_compatible
--def test_ap_wpa2_ptk_rekey(dev, apdev):
--    """WPA2-PSK AP and PTK rekey enforced by station"""
--    ssid = "test-wpa2-psk"
 -    passphrase = 'qwertyuiop'
--    params = hostapd.wpa2_params(ssid=ssid, passphrase=passphrase)
--    hapd = hostapd.add_ap(apdev[0], params)
--
--    Wlantest.setup(hapd)
--    wt = Wlantest()
--    wt.flush()
--    wt.add_passphrase(passphrase)
--
--    dev[0].connect(ssid, psk=passphrase, wpa_ptk_rekey="1", scan_freq="2412")
--    ev = dev[0].wait_event(["WPA: Key negotiation completed",
--                            "CTRL-EVENT-DISCONNECTED"])
--    if ev is None:
--        raise Exception("PTK rekey timed out")
--    if "CTRL-EVENT-DISCONNECTED" in ev:
--       raise Exception("Disconnect instead of rekey")
--    hwsim_utils.test_connectivity(dev[0], hapd)
--
- def test_ap_wpa2_ptk_rekey_blocked_ap(dev, apdev):
-     """WPA2-PSK AP and PTK rekey enforced by station and AP blocking it"""
-     ssid = "test-wpa2-psk"
-@@ -340,23 +297,6 @@ def test_ap_wpa2_sha256_ptk_rekey_ap(dev, apdev):
++    passphrase = 'qwertyuiopasdfgh'
+     params = hostapd.wpa2_params(ssid=ssid, passphrase=passphrase)
+     hapd = hostapd.add_ap(apdev[0], params)
+ 
+@@ -340,23 +340,6 @@ def test_ap_wpa2_sha256_ptk_rekey_ap(dev, apdev):
      check_mib(dev[0], [("dot11RSNAAuthenticationSuiteRequested", "00-0f-ac-6"),
                         ("dot11RSNAAuthenticationSuiteSelected", "00-0f-ac-6")])
  
@@ -815,7 +705,7 @@ index 9655093..b452abe 100644
  def test_ap_wpa_ptk_rekey_ap(dev, apdev):
      """WPA-PSK/TKIP AP and PTK rekey enforced by AP"""
 diff --git a/tests/hwsim/vm/inside.sh b/tests/hwsim/vm/inside.sh
-index 31dfb9d..424b48b 100755
+index 31dfb9d57..424b48b28 100755
 --- a/tests/hwsim/vm/inside.sh
 +++ b/tests/hwsim/vm/inside.sh
 @@ -163,7 +163,7 @@ else
@@ -827,3 +717,15 @@ index 31dfb9d..424b48b 100755
  
  	mkdir -p /var/run/dbus
  	touch /var/run/dbus/hwsim-test
+diff --git a/wpa_supplicant/Makefile b/wpa_supplicant/Makefile
+index 743c8acd6..0a5ded9c4 100644
+--- a/wpa_supplicant/Makefile
++++ b/wpa_supplicant/Makefile
+@@ -1205,6 +1205,7 @@ endif
+ 
+ ifeq ($(CONFIG_TLS), openssl)
+ CFLAGS += -DCRYPTO_RSA_OAEP_SHA256
++CFLAGS += -DCRYPTO_DRBG_RANDOM
+ ifdef TLS_FUNCS
+ CFLAGS += -DEAP_TLS_OPENSSL
+ OBJS += ../src/crypto/tls_openssl.o
