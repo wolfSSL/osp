@@ -1,3 +1,42 @@
+diff --git a/configure b/configure
+index f482cb8077..30b5562cb8 100755
+--- a/configure
++++ b/configure
+@@ -5252,6 +5252,10 @@ fi
+ #   Project: Library: Security configuration
+ ##
+ 
++# MD5 and DES are not in the FIPS set
++enable_md5=no
++enable_des=no
++
+ # Check whether --enable-des was given.
+ if test "${enable_des+set}" = set; then :
+   enableval=$enable_des;
+@@ -26934,6 +26938,9 @@ fi
+ if test "x$enable_md5" = "xno"; then
+     authmodes=`echo $authmodes | $SED 's/MD5 *//;'`
+ fi
++if test "x$enable_des" = "xno"; then
++    encrmodes=`echo $encrmodes | $SED 's/DES *//;'`
++fi
+ if test "x$ac_cv_func_AES_cfb128_encrypt" = xyes ||
+    test "x$CRYPTO" = xinternal; then
+     encrmodes="$encrmodes AES128"
+diff --git a/configure.d/config_os_misc2 b/configure.d/config_os_misc2
+index b0b4bcab22..a21c224930 100644
+--- a/configure.d/config_os_misc2
++++ b/configure.d/config_os_misc2
+@@ -95,6 +95,9 @@ fi
+ if test "x$enable_md5" = "xno"; then
+     authmodes=`echo $authmodes | $SED 's/MD5 *//;'`
+ fi
++if test "x$enable_des" = "xno"; then
++    encrmodes=`echo $encrmodes | $SED 's/DES *//;'`
++fi
+ if test "x$ac_cv_func_AES_cfb128_encrypt" = xyes ||
+    test "x$CRYPTO" = xinternal; then
+     encrmodes="$encrmodes AES128"
 diff --git a/configure.d/config_project_with_enable b/configure.d/config_project_with_enable
 index cdf56deb69..476cb24c1d 100644
 --- a/configure.d/config_project_with_enable
