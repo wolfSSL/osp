@@ -1,8 +1,7 @@
 # Copyright (C) 2026 wolfSSL Inc.
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# wolfSSL TLS backend for Qt 6, built as an external plugin against an
-# installed Qt. See README.md.
+# wolfSSL TLS backend for Qt 6, built against an installed Qt.
 
 cmake_minimum_required(VERSION 3.16)
 
@@ -12,7 +11,6 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 set(CMAKE_AUTOMOC ON)
 
-# The private API dependency is intended and documented (README.md).
 set(QT_NO_PRIVATE_MODULE_WARNING ON)
 find_package(Qt6 REQUIRED COMPONENTS Core Network)
 # Qt 6.9 and later need the private module requested explicitly.
@@ -20,15 +18,12 @@ if(Qt6_VERSION VERSION_GREATER_EQUAL 6.9)
     find_package(Qt6 REQUIRED COMPONENTS NetworkPrivate)
 endif()
 
-# Install into Qt's own plugin directory by default (see install() below).
 if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
     set(CMAKE_INSTALL_PREFIX "${QT6_INSTALL_PREFIX}" CACHE PATH
         "Install prefix" FORCE)
 endif()
 
-# The plugin implements QTlsBackend, which is private Qt API. Build it
-# against the Qt minor version it was written for, and rebuild it for each
-# new Qt minor version.
+# QTlsBackend is private API: rebuild for each Qt minor version.
 set(QT_WOLFSSL_QT_VERSION 6.12)
 option(QT_WOLFSSL_IGNORE_QT_VERSION
     "Build against a Qt version other than ${QT_WOLFSSL_QT_VERSION}" OFF)
@@ -45,10 +40,8 @@ if(NOT Qt6_VERSION_MAJOR EQUAL 6
     endif()
 endif()
 
-# The plugin also compiles qtbase/src/plugins/tls/shared (Qt's generic
-# X.509 and key code, which Qt does not install), so it needs the qtbase
-# source tree of the Qt it is built against. The Qt online installer puts it
-# in Qt/<version>/Src/qtbase with the "Sources" component.
+# qtbase/src/plugins/tls/shared is not installed, so the qtbase sources
+# are needed (Qt/<version>/Src/qtbase from the online installer).
 set(QT_WOLFSSL_QTBASE_SOURCE "" CACHE PATH
     "qtbase source tree of the Qt version the plugin is built against")
 if(NOT QT_WOLFSSL_QTBASE_SOURCE
@@ -161,9 +154,7 @@ int main()
 
 cmake_pop_check_state()
 
-# DTLS needs QDtls in Qt (the dtls feature) and DTLS in wolfSSL; without
-# either, the plugin is built for TLS only. The sources
-# test QT_CONFIG(wolfssl_dtls), as they would inside qtbase.
+# DTLS needs the dtls feature in Qt and DTLS in wolfSSL.
 option(QT_WOLFSSL_DTLS "Build DTLS support (QDtls, QDtlsClientVerifier)" ON)
 if(QT_WOLFSSL_DTLS AND QT_FEATURE_dtls AND QT_FEATURE_udpsocket
         AND QT_WOLFSSL_HAVE_DTLS)
@@ -224,15 +215,12 @@ endif()
 
 target_compile_features(QTlsBackendWolfSSLPlugin PRIVATE cxx_std_17)
 
-# The sources include "../shared/...", as inside qtbase. Searched from the
-# shared directory itself, that path resolves to the same directory.
+# for "../shared/..." includes
 target_include_directories(QTlsBackendWolfSSLPlugin PRIVATE
     "${QT_WOLFSSL_SHARED}")
 
-# Keep the run-time paths to the Qt and wolfSSL libraries the plugin was
-# built against, so that it does not pick up another libwolfssl or Qt from
-# the system library directories. INSTALL_RPATH_USE_LINK_PATH is not enough:
-# it drops directories inside this source tree.
+# Keep the RUNPATH to the Qt and wolfSSL used for the build.
+# INSTALL_RPATH_USE_LINK_PATH drops paths inside this source tree.
 if(UNIX)
     set(_qt_wolfssl_rpath "${QT6_INSTALL_PREFIX}/${QT6_INSTALL_LIBS}")
     if(WrapWolfSSL_LIBRARY_DIR)
@@ -257,10 +245,7 @@ target_compile_definitions(QTlsBackendWolfSSLPlugin PRIVATE
     QT_NO_CAST_FROM_ASCII
 )
 
-# Install into Qt's own plugin directory by default, where every Qt
-# application finds it. Set CMAKE_INSTALL_PREFIX to install elsewhere and
-# point QT_PLUGIN_PATH (or QCoreApplication::addLibraryPath()) at
-# <prefix>/plugins.
+# Default: Qt's plugin directory. Elsewhere, use QT_PLUGIN_PATH.
 if(DEFINED QT6_INSTALL_PLUGINS)
     set(QT_WOLFSSL_PLUGIN_DIR "${QT6_INSTALL_PLUGINS}/tls")
 else()

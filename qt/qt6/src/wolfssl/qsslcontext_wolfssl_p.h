@@ -45,8 +45,7 @@
 
 #include <memory>
 
-/* Forward declarations, so that this header does not pull in wolfSSL
- * (wolfssl/options.h must be the first wolfSSL header in every TU). */
+/* wolfssl/options.h must come first, so do not include wolfSSL here. */
 struct WOLFSSL_CTX;
 struct WOLFSSL;
 struct WOLFSSL_SESSION;
@@ -56,12 +55,8 @@ QT_BEGIN_NAMESPACE
 
 namespace QTlsPrivate {
 
-/* The object that owns a WOLFSSL and answers the callbacks registered on
- * the shared WOLFSSL_CTX: a TLS socket (TlsCryptographWolfSSL) or a DTLS
- * connection (qdtls_wolfssl.cpp). It is set as the I/O read and write
- * context and as the certificate callback context of each WOLFSSL; always
- * pass a WolfSSLCallbacks pointer there, never a pointer to the derived
- * class. */
+/* Owner of a WOLFSSL (TLS socket or DTLS connection). Set as its I/O and
+ * cert callback context; always pass a WolfSSLCallbacks pointer. */
 class WolfSSLCallbacks
 {
 public:
@@ -94,15 +89,13 @@ public:
 /* QSsl::DtlsV1_0 ... DtlsV1_2OrLater */
 bool isDtlsProtocol(QSsl::SslProtocol protocol);
 
-/* Which PSK callbacks are registered. Decided in one place (pskPolicy()) and
- * used both when the WOLFSSL_CTX is created and when a WOLFSSL object is set
- * up. */
+/* PSK callbacks to register, for both the CTX and each WOLFSSL. */
 struct PskPolicy
 {
-    bool clientTls12 = false; /* wolfSSL_CTX_set_psk_client_callback */
-    bool clientTls13 = false; /* wolfSSL_CTX_set_psk_client_cs_callback */
-    bool serverTls12 = false; /* wolfSSL_CTX_set_psk_server_callback */
-    bool serverTls13 = false; /* wolfSSL_CTX_set_psk_server_tls13_callback */
+    bool clientTls12 = false;
+    bool clientTls13 = false;
+    bool serverTls12 = false;
+    bool serverTls13 = false;
 
     bool any() const
     {
@@ -116,10 +109,7 @@ bool tls13ExternalPskRequested();
 
 } /* namespace QTlsPrivate */
 
-/* The definition of QSslContext is backend-specific (see
- * TlsCryptograph::checkSettingSslContext()). This one wraps a WOLFSSL_CTX
- * built from a QSslConfiguration and caches the last session for
- * resumption, like the OpenSSL backend's QSslContext. */
+/* WOLFSSL_CTX built from a QSslConfiguration; caches the last session. */
 class QSslContext
 {
 public:
@@ -134,12 +124,9 @@ public:
     QSslError::SslError error() const { return errorCode; }
     QString errorString() const { return errorStr; }
 
-    /* The caller owns the returned object (wolfSSL_free()). */
+    /* caller frees */
     WOLFSSL *createSsl();
 
-    /* Called when a handshake completes (or a new session ticket arrives):
-     * keeps a reference to the session for resumption and, unless session
-     * persistence is disabled, its serialized form. */
     bool cacheSession(WOLFSSL *ssl);
     void cacheSession(WOLFSSL_SESSION *session);
 
@@ -155,8 +142,7 @@ public:
 
     QSslSocket::SslMode mode() const { return m_mode; }
 
-    /* The TLS 1.3 suite an external PSK is bound to, or nullptr if the
-     * cipher list has none that fits (see init()). */
+    /* TLS 1.3 suite for external PSK, or nullptr */
     const char *tls13PskCipher() const
     {
         return m_tls13PskCipher.isEmpty() ? nullptr

@@ -56,13 +56,10 @@ public:
     QTlsBackendWolfSSL();
     ~QTlsBackendWolfSSL() override;
 
-    /* Human-readable text for a wolfSSL or wolfCrypt error code. */
     static QString errorString(int errorCode);
-    /* A QSslCipher for one of wolfSSL's own suite names, such as
-     * "ECDHE-RSA-AES128-GCM-SHA256" or "TLS13-AES128-GCM-SHA256". */
+    /* takes wolfSSL suite names ("TLS13-AES128-GCM-SHA256") */
     static QSslCipher ciphersuiteFromName(QLatin1StringView name);
-    /* The TLS supported group (IANA "TLS Supported Groups" registry) for a
-     * QSslEllipticCurve id, or 0. The ids are those code points. */
+    /* curve ids are IANA TLS group code points; 0 if unknown */
     static int tlsGroupForCurve(int curveId);
 
 private:

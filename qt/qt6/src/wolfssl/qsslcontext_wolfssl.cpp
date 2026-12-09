@@ -37,7 +37,6 @@
 
 #include <algorithm>
 
-/* wolfssl/options.h must come first, see qtlsbackend_wolfssl.cpp. */
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
 
@@ -123,9 +122,7 @@ QT_WARNING_POP
 
 bool tls13ExternalPskRequested()
 {
-    /* The same opt-in as the OpenSSL backend: a TLS 1.3 client asks the
-     * application for an external PSK only when this is set, since it has
-     * to do so before it knows whether the server wants one. */
+    /* same opt-in as the OpenSSL backend */
     return qEnvironmentVariableIsSet("QT_USE_TLS_1_3_PSK");
 }
 
@@ -133,7 +130,6 @@ PskPolicy pskPolicy(const QSslConfiguration &configuration,
                     QSslSocket::SslMode mode)
 {
     const QSsl::SslProtocol protocol = configuration.protocol();
-    /* DTLS is DTLS 1.2 only, which uses the TLS 1.2 callbacks. */
     const bool tls12Possible = protocol != QSsl::TlsV1_3
             && protocol != QSsl::TlsV1_3OrLater;
     const bool tls13Possible = protocol != QSsl::TlsV1_2
@@ -142,22 +138,16 @@ PskPolicy pskPolicy(const QSslConfiguration &configuration,
     PskPolicy policy;
     if (mode == QSslSocket::SslClientMode) {
 #ifndef WOLFSSL_PSK_ONE_ID
-        /* wolfSSL calls a client PSK callback while it builds every TLS 1.3
-         * ClientHello. With the cipher suite callback registered, it calls
-         * that one there instead (once per TLS 1.3 suite) and takes a key
-         * length of 0 as "no PSK"; the TLS 1.2 callback is then only called
-         * once the server has chosen a TLS 1.2 PSK suite. */
+        /* The cs callback handles the TLS 1.3 ClientHello (0 = no PSK);
+         * the TLS 1.2 one runs only for a TLS 1.2 PSK suite. */
         policy.clientTls12 = tls12Possible;
         policy.clientTls13 = tls13Possible;
 #else
-        /* wolfSSL: with WOLFSSL_PSK_ONE_ID the TLS 1.2 callback is called
-         * for the TLS 1.3 ClientHello and cannot answer "no PSK". Register
-         * it only when TLS 1.3 cannot be negotiated. */
+        /* wolfSSL: with WOLFSSL_PSK_ONE_ID the TLS 1.2 callback is used
+         * for TLS 1.3 too and cannot say "no PSK". */
         policy.clientTls12 = !tls13Possible;
 #endif
     } else if (mode == QSslSocket::SslServerMode) {
-        /* Like the OpenSSL backend, a server always answers PSK identities,
-         * TLS 1.2 and TLS 1.3 alike. */
         policy.serverTls12 = tls12Possible;
         policy.serverTls13 = tls13Possible;
     }
@@ -172,9 +162,6 @@ namespace {
 
 WolfSSLCallbacks *cryptographFromSsl(WOLFSSL *ssl)
 {
-    /* The I/O read context is the object that owns ssl (see
-     * TlsCryptographWolfSSL::initSsl() and qdtls_wolfssl.cpp); the other
-     * callbacks reuse it. */
     return ssl ? static_cast<WolfSSLCallbacks *>(wolfSSL_GetIOReadCtx(ssl))
                : nullptr;
 }
@@ -199,7 +186,6 @@ int q_wolfssl_io_send(WOLFSSL *, char *buf, int sz, void *ctx)
 
 int q_wolfssl_verify_callback(int preverify, WOLFSSL_X509_STORE_CTX *store)
 {
-    /* userCtx is set with wolfSSL_SetCertCbCtx() for every WOLFSSL object. */
     auto *tls = store ? static_cast<WolfSSLCallbacks *>(store->userCtx)
                       : nullptr;
     if (!tls) {
@@ -212,8 +198,7 @@ int q_wolfssl_verify_callback(int preverify, WOLFSSL_X509_STORE_CTX *store)
 
 int q_wolfssl_new_session_callback(WOLFSSL *ssl, WOLFSSL_SESSION *session)
 {
-    /* Returning 0 tells wolfSSL that we did not keep the reference it took
-     * for us; the session is serialized (or referenced) separately. */
+    /* 0: we did not keep wolfSSL's reference */
     if (auto *tls = cryptographFromSsl(ssl))
         return tls->handleNewSession(session);
     return 0;
@@ -236,9 +221,7 @@ unsigned int q_wolfssl_psk_server_callback(WOLFSSL *ssl, const char *identity,
                                            unsigned char *key,
                                            unsigned int maxKeyLen)
 {
-    /* wolfSSL falls back to this (TLS 1.2) callback during a TLS 1.3
-     * handshake when the TLS 1.3 callback finds no key. The application has
-     * already been asked by then. */
+    /* wolfSSL falls back to this in TLS 1.3; already asked */
     if (wolfSSL_GetVersion(ssl) == WOLFSSL_TLSV1_3)
         return 0;
     if (auto *tls = cryptographFromSsl(ssl))
@@ -254,7 +237,6 @@ unsigned int q_wolfssl_psk_client_cs_callback(WOLFSSL *ssl, const char *hint,
                                               unsigned int maxKeyLen,
                                               const char *cipherName)
 {
-    /* TLS 1.3 has no identity hint. */
     Q_UNUSED(hint);
     if (auto *tls = cryptographFromSsl(ssl)) {
         return tls->pskClientTls13Callback(cipherName, identity,
@@ -289,7 +271,6 @@ QByteArray cipherListFromConfiguration(const QSslConfiguration &configuration,
     };
 
     if (dtls) {
-        /* DTLS 1.2 only: no TLS 1.3 suites. */
 #if QT_CONFIG(dtls)
         if (ciphers.isEmpty())
             ciphers = QTlsBackend::defaultDtlsCiphers();
@@ -299,9 +280,8 @@ QByteArray cipherListFromConfiguration(const QSslConfiguration &configuration,
         if (ciphers.isEmpty())
             ciphers = QTlsBackend::defaultCiphers();
 
-        /* OpenSSL keeps its TLS 1.3 suites (set separately) when the list
-         * has only TLS 1.2 suites, and the other way round. Do the same, so
-         * that a list without TLS 1.3 suites does not disable TLS 1.3. */
+        /* As OpenSSL: a list without TLS 1.3 (or 1.2) suites keeps the
+         * defaults for that version. */
         const bool hasTls13 = std::any_of(ciphers.cbegin(), ciphers.cend(),
                                           isTls13);
         const bool hasTls12 = std::any_of(
@@ -318,15 +298,11 @@ QByteArray cipherListFromConfiguration(const QSslConfiguration &configuration,
         }
     }
 
-    /* The names are wolfSSL's own suite names (see
-     * QTlsBackendWolfSSL::ensureInitialized()); wolfSSL takes TLS 1.2 and
-     * TLS 1.3 suites in one list. */
     QByteArray list;
     for (const QSslCipher &cipher : std::as_const(ciphers)) {
         if (cipher.isNull())
             continue;
-        /* wolfSSL offers PSK suites whether or not a PSK callback is set;
-         * OpenSSL does not. Leave them out when no callback is registered. */
+        /* wolfSSL offers PSK suites even without a callback */
         if (!withPsk && cipher.authenticationMethod() == "PSK"_L1)
             continue;
         if (!list.isEmpty())
@@ -373,7 +349,6 @@ void QSslContext::init(QSslSocket::SslMode mode,
 
     const bool client = mode == QSslSocket::SslClientMode;
 
-    /* Protocol versions. The backend offers TLS 1.2 and TLS 1.3 only. */
     WOLFSSL_METHOD *method = nullptr;
     bool needsMinimumTls12 = false;
     switch (configuration.protocol()) {
@@ -391,9 +366,7 @@ void QSslContext::init(QSslSocket::SslMode mode,
     case QSsl::TlsV1_2OrLater:
 QT_WARNING_PUSH
 QT_WARNING_DISABLE_DEPRECATED
-    /* wolfSSL: no TLS 1.0 or 1.1 here, so "1.0 or later" and "1.1 or
-     * later" negotiate TLS 1.2 or 1.3, as OpenSSL does at its default
-     * security level. */
+    /* no TLS 1.0/1.1, as OpenSSL at its default security level */
     case QSsl::TlsV1_0OrLater:
     case QSsl::TlsV1_1OrLater:
 QT_WARNING_POP
@@ -401,8 +374,7 @@ QT_WARNING_POP
         needsMinimumTls12 = true;
         break;
 #if QT_CONFIG(wolfssl_dtls)
-    /* DTLS 1.2 only: no QSsl::DtlsV1_3 exists, and DTLS 1.0 is not offered,
-     * so "1.0 or later" negotiates DTLS 1.2. */
+    /* DTLS 1.2 only */
     case QSsl::DtlsV1_2:
     case QSsl::DtlsV1_2OrLater:
 QT_WARNING_PUSH
@@ -439,13 +411,10 @@ QT_WARNING_POP
         }
     }
 
-    /* The I/O bridge. Only the functions are set here; the per-connection
-     * context is set in createSsl()'s caller, since a QSslContext can be
-     * shared between sockets. */
+    /* the I/O context is set per WOLFSSL */
     wolfSSL_CTX_SetIORecv(ctx, q_wolfssl_io_recv);
     wolfSSL_CTX_SetIOSend(ctx, q_wolfssl_io_send);
 
-    /* Ciphers */
 #ifndef NO_PSK
     const QTlsPrivate::PskPolicy psk
             = QTlsPrivate::pskPolicy(configuration, mode);
@@ -464,16 +433,13 @@ QT_WARNING_POP
         return;
     }
 
-    /* wolfSSL picks the server's preferred suite by default, as Qt does
-     * unless asked otherwise. */
     if (!client
         && configuration.testSslOption(
                 QSsl::SslOptionDisableServerCipherPreference)) {
         wolfSSL_CTX_UseClientSuites(ctx);
     }
 
-    /* CA certificates for peer verification. Expired certificates are left
-     * out, as in the OpenSSL backend. */
+    /* skip expired CAs, as the OpenSSL backend */
     const QDateTime now = QDateTime::currentDateTimeUtc();
     const auto caCertificates = configuration.caCertificates();
     for (const QSslCertificate &caCertificate : caCertificates) {
@@ -490,14 +456,10 @@ QT_WARNING_POP
         }
     }
 
-    /* The system CA certificates are already in the default configuration
-     * (QTlsBackendWolfSSL::ensureInitialized()), so there is nothing to load
-     * on demand: the backend never reports on-demand loading as supported.
-     * On Windows this also means that missing roots are not fetched from
-     * Windows Update during the handshake, unlike the OpenSSL backend. */
+    /* System CAs are loaded at start-up; no on-demand loading, so no
+     * roots from Windows Update. */
     Q_UNUSED(allowRootCertOnDemandLoading);
 
-    /* Local certificate and private key */
     if (!configuration.localCertificate().isNull()) {
         const QSslKey privateKey = configuration.privateKey();
         if (privateKey.isNull()) {
@@ -512,7 +474,6 @@ QT_WARNING_POP
             return;
         }
 
-        /* The local certificate first, then any intermediates. */
         QByteArray chainPem = configuration.localCertificate().toPem();
         const auto chain = configuration.localCertificateChain();
         for (qsizetype i = 1; i < chain.size(); ++i)
@@ -548,10 +509,7 @@ QT_WARNING_POP
         }
     }
 
-    /* Peer verification. wolfSSL only verifies (and a server only requests a
-     * client certificate) with WOLFSSL_VERIFY_PEER. The callback records the
-     * errors and lets the handshake continue; QSslSocket's peerVerifyMode
-     * decides afterwards whether they matter. */
+    /* the callback only collects errors; Qt decides later */
     if (configuration.peerVerifyMode() == QSslSocket::VerifyNone) {
         wolfSSL_CTX_set_verify(ctx, WOLFSSL_VERIFY_NONE, nullptr);
     } else {
@@ -564,7 +522,6 @@ QT_WARNING_POP
     if (configuration.peerVerifyDepth() != 0)
         wolfSSL_CTX_set_verify_depth(ctx, configuration.peerVerifyDepth());
 
-    /* Session tickets and resumption */
 #ifdef HAVE_SESSION_TICKET
     const bool ticketsDisabled
             = configuration.testSslOption(QSsl::SslOptionDisableSessionTickets);
@@ -579,17 +536,13 @@ QT_WARNING_POP
     }
 #endif /* HAVE_SESSION_TICKET */
 
-    /* Called for every new session (TLS 1.2 at the end of the handshake,
-     * TLS 1.3 for each NewSessionTicket); needs HAVE_EXT_CACHE. */
+    /* needs HAVE_EXT_CACHE */
     if (client)
         wolfSSL_CTX_sess_set_new_cb(ctx, q_wolfssl_new_session_callback);
 
-    /* A persisted session set by the application. */
     if (!configuration.sessionTicket().isEmpty())
         m_sessionASN1 = configuration.sessionTicket();
 
-    /* Diffie-Hellman parameters (server side, TLS 1.2 DHE suites), validated
-     * by QTlsBackendWolfSSL::dhParametersFromDer/Pem(). */
     const QSslDiffieHellmanParameters dhParameters
             = configuration.diffieHellmanParameters();
     if (!dhParameters.isValid()) {
@@ -598,7 +551,6 @@ QT_WARNING_POP
     }
 #ifndef NO_DH
     if (!client && !dhParameters.isEmpty()) {
-        /* QSslContext is a friend of QSslDiffieHellmanParameters. */
         const QByteArray &der = dhParameters.d->derData;
         const int ret = wolfSSL_CTX_SetTmpDH_buffer(
                 ctx, reinterpret_cast<const unsigned char *>(der.constData()),
@@ -611,7 +563,6 @@ QT_WARNING_POP
     }
 #endif /* !NO_DH */
 
-    /* External PSK (TLS 1.3 resumption does not use these callbacks) */
 #ifndef NO_PSK
     if (psk.clientTls12)
         wolfSSL_CTX_set_psk_client_callback(ctx, q_wolfssl_psk_client_callback);
@@ -632,10 +583,7 @@ QT_WARNING_POP
                 ctx, q_wolfssl_psk_server_tls13_callback);
     }
 
-    /* A TLS 1.3 external PSK is bound to a hash. As OpenSSL does for the
-     * PSK callbacks of QSslSocket, use SHA-256: the first SHA-256 suite of
-     * the cipher list. The server only accepts the PSK with exactly this
-     * suite; the client accepts any suite with the same hash. */
+    /* TLS 1.3 PSK uses SHA-256, as with OpenSSL: the first such suite */
     if (psk.clientTls13 || psk.serverTls13) {
         const auto names = cipherList.split(':');
         for (const QByteArray &name : names) {
@@ -649,9 +597,6 @@ QT_WARNING_POP
     }
 #endif /* !NO_PSK */
 
-    /* Elliptic curves, in the order of preference given. wolfSSL takes the
-     * TLS group code points, which are the QSslEllipticCurve ids of this
-     * backend; this sets both supported_groups and the TLS 1.3 key shares. */
     const QList<QSslEllipticCurve> curves = configuration.ellipticCurves();
     if (!curves.isEmpty()) {
         QList<int> groups;
@@ -709,8 +654,6 @@ WOLFSSL *QSslContext::createSsl()
         }
 
         if (session && wolfSSL_set_session(ssl, session) != WOLFSSL_SUCCESS) {
-            /* An expired session or one for another protocol version; start
-             * a full handshake. */
             qCDebug(lcTlsBackendWolfSSL,
                     "Could not resume the cached TLS session");
             wolfSSL_SESSION_free(session);

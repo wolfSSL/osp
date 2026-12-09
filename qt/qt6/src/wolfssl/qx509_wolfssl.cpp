@@ -40,7 +40,6 @@
 
 #include <memory>
 
-/* wolfssl/options.h must come first, see qtlsbackend_wolfssl.cpp. */
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
 #include <wolfssl/error-ssl.h>
@@ -74,7 +73,7 @@ using CertManagerPtr
 
 bool isCaCertificate(const QSslCertificate &cert)
 {
-    /* basicConstraints, as parsed by X509CertificateGeneric. */
+    /* basicConstraints */
     const auto extensions = cert.extensions();
     for (const QSslCertificateExtension &extension : extensions) {
         if (extension.oid() == "2.5.29.19"_L1)
@@ -83,9 +82,7 @@ bool isCaCertificate(const QSslCertificate &cert)
     return false;
 }
 
-/* keyUsage (RFC 5280, 4.2.1.3): may the certificate sign certificates?
- * X509CertificateGeneric keeps the extension as the DER BIT STRING;
- * keyCertSign is bit 5. Without the extension, any use is allowed. */
+/* keyUsage keyCertSign (bit 5); no extension allows any use */
 bool mayIssueCertificates(const QSslCertificate &cert)
 {
     const auto extensions = cert.extensions();
@@ -104,7 +101,6 @@ bool mayIssueCertificates(const QSslCertificate &cert)
 
 TlsKey *X509CertificateWolfSSL::publicKey() const
 {
-    /* As in the Schannel backend. */
     auto key = std::make_unique<TlsKeyWolfSSL>(QSsl::PublicKey);
     if (publicKeyAlgorithm != QSsl::Opaque)
         key->decodeDer(QSsl::PublicKey, publicKeyAlgorithm, publicKeyDerData,
@@ -115,8 +111,6 @@ TlsKey *X509CertificateWolfSSL::publicKey() const
 QSslError::SslError X509CertificateWolfSSL::sslErrorFromWolfSSL(
         int code, int depth, const QList<QSslCertificate> &chain)
 {
-    /* wolfSSL's own error codes (OPENSSL_COMPATIBLE_DEFAULTS is not used),
-     * as they come from certificate parsing and the verify callback. */
     switch (code) {
     case ASN_NO_SIGNER_E: {
         const QSslCertificate cert = chain.value(depth);
@@ -139,7 +133,7 @@ QSslError::SslError X509CertificateWolfSSL::sslErrorFromWolfSSL(
     case ASN_SIG_OID_E:
     case ASN_SIG_HASH_E:
     case ASN_SIG_KEY_E:
-    case HASH_TYPE_E: /* for example MD5, unless WOLFSSL_ALLOW_MD5_CERT_SIGS */
+    case HASH_TYPE_E: /* e.g. MD5 */
         return QSslError::UnableToDecryptCertificateSignature;
     case NOT_CA_ERROR:
         return QSslError::InvalidCaCertificate;
@@ -151,14 +145,12 @@ QSslError::SslError X509CertificateWolfSSL::sslErrorFromWolfSSL(
     case EXTKEYUSE_AUTH_E:
     case KEYUSAGE_E:
     case EXTKEYUSAGE_E:
-        /* KEYUSAGE_E also covers keyCertSign without cA, which wolfSSL
-         * rejects as RFC 5280 requires. */
+        /* also keyCertSign without cA (RFC 5280) */
         return QSslError::InvalidPurpose;
     case CRL_CERT_REVOKED:
         return QSslError::CertificateRevoked;
     case RSA_KEY_SIZE_E:
     case ECC_KEY_SIZE_E:
-        /* The issuer's key is below the configured minimum size. */
         return QSslError::CertificateRejected;
     default:
         qCDebug(lcTlsBackendWolfSSL)
@@ -170,9 +162,8 @@ QSslError::SslError X509CertificateWolfSSL::sslErrorFromWolfSSL(
 
 void X509CertificateWolfSSL::addValidityErrors(QList<QSslError> *errors)
 {
-    /* Only certificates that already have an error: for the others wolfSSL
-     * has checked the dates itself, and a certificate it did not use (such
-     * as an expired cross-signed root sent by a server) must not fail. */
+    /* Only certificates with an error: an unused expired cross-signed
+     * root must not fail. */
     QList<QSslCertificate> checked;
     const QDateTime now = QDateTime::currentDateTimeUtc();
     const QList<QSslError> existing = *errors;
@@ -196,8 +187,6 @@ void X509CertificateWolfSSL::addValidityErrors(QList<QSslError> *errors)
 QList<QSslError> X509CertificateWolfSSL::verify(
         const QList<QSslCertificate> &chain, const QString &hostName)
 {
-    /* TLSTODO: add the system CA certificates, as the OpenSSL
-     * backend does when they are loaded on demand. */
     return verify(QSslConfiguration::defaultConfiguration().caCertificates(),
                   chain, hostName);
 }
@@ -216,8 +205,7 @@ QList<QSslError> X509CertificateWolfSSL::verify(
         return {QSslError(QSslError::UnspecifiedError)};
     }
 
-    /* As in the OpenSSL backend, expired CA certificates are left out so that
-     * they cannot shadow a valid one with the same name. */
+    /* an expired CA must not shadow a valid one */
     const QDateTime now = QDateTime::currentDateTimeUtc();
     for (const QSslCertificate &caCertificate : caCertificates) {
         if (caCertificate.expiryDate() < now)
@@ -227,11 +215,8 @@ QList<QSslError> X509CertificateWolfSSL::verify(
                                         WOLFSSL_FILETYPE_ASN1);
     }
 
-    /* Like OpenSSL, stop the path at the first certificate that a trusted
-     * CA certificate signed: certificates the peer sent above it, such as
-     * a cross-signed copy of the root, are not part of the path and must
-     * not add errors. Nothing has been added as a chain CA yet, so this
-     * checks against the trusted CA certificates only. */
+    /* As OpenSSL, end the path at the first certificate a trusted CA
+     * signed. */
     qsizetype pathLength = chain.size();
     for (qsizetype depth = 0; depth < chain.size(); ++depth) {
         const QByteArray der = chain.at(depth).toDer();
@@ -248,11 +233,7 @@ QList<QSslError> X509CertificateWolfSSL::verify(
 
     QList<QSslError> errors;
 
-    /* wolfSSL's certificate manager verifies one certificate at a time
-     * against the CAs it holds. Walk the chain from the top, as wolfSSL does
-     * with a peer's chain during a handshake: verify a certificate, then add
-     * it as a chain CA (which wolfSSL refuses for certificates that are not
-     * CAs) so that the next one down can be verified against it. */
+    /* From the top: verify each certificate, then add it as a chain CA. */
     bool issuerMissing = false;
     for (qsizetype depth = pathLength - 1; depth >= 0; --depth) {
         const QSslCertificate &cert = chain.at(depth);
@@ -265,8 +246,6 @@ QList<QSslError> X509CertificateWolfSSL::verify(
 
         const int verified = wolfSSL_CertManagerVerifyBuffer(
                 cm.get(), bytes(der), long(der.size()), WOLFSSL_FILETYPE_ASN1);
-        /* A missing issuer below an unusable one is a consequence of the
-         * error already reported for that one. */
         if (verified != WOLFSSL_SUCCESS
             && !(issuerMissing && verified == ASN_NO_SIGNER_E)) {
             errors << QSslError(
@@ -276,11 +255,8 @@ QList<QSslError> X509CertificateWolfSSL::verify(
         if (depth == 0)
             break;
 
-        /* wolfSSL refuses chain CAs without basicConstraints cA, but it may
-         * fail on another check first (such as keyCertSign without cA), so
-         * look at the extension here. The certificate manager does not check
-         * keyCertSign when it loads a CA (the handshake does), so check that
-         * here too, except for a self-signed root. */
+        /* wolfSSL: the CertManager does not check keyCertSign when it
+         * loads a CA, and may report another error before missing cA. */
         if (!isCaCertificate(cert)
             || (!cert.isSelfSigned() && !mayIssueCertificates(cert))) {
             errors << QSslError(QSslError::InvalidCaCertificate, cert);
@@ -291,9 +267,7 @@ QList<QSslError> X509CertificateWolfSSL::verify(
                 cm.get(), bytes(der), long(der.size()), WOLFSSL_FILETYPE_ASN1,
                 0, WOLFSSL_LOAD_FLAG_DATE_ERR_OKAY, WOLFSSL_CHAIN_CA);
         issuerMissing = loaded != WOLFSSL_SUCCESS;
-        /* A certificate that verified but cannot act as an issuer (for
-         * example a CA without keyCertSign) needs its own error: the missing
-         * issuer of the certificate below is not reported. */
+        /* the missing issuer below is not reported, so report this */
         if (issuerMissing && verified == WOLFSSL_SUCCESS) {
             QSslError::SslError error =
                     sslErrorFromWolfSSL(loaded, int(depth), chain);
@@ -305,8 +279,6 @@ QList<QSslError> X509CertificateWolfSSL::verify(
 
     addValidityErrors(&errors);
 
-    /* These come first. Every certificate in the chain is checked for
-     * blacklisting, including the root, as in the TLS and DTLS paths. */
     QList<QSslError> result;
     for (const QSslCertificate &cert : chain) {
         if (cert.isBlacklisted())
@@ -323,7 +295,6 @@ bool X509CertificateWolfSSL::importPkcs12(
         QIODevice *device, QSslKey *key, QSslCertificate *cert,
         QList<QSslCertificate> *caCertificates, const QByteArray &passPhrase)
 {
-    /* These are required */
     Q_ASSERT(device);
     Q_ASSERT(key);
     Q_ASSERT(cert);
@@ -351,7 +322,7 @@ bool X509CertificateWolfSSL::importPkcs12(
     byte *certDer = nullptr;
     word32 certDerSize = 0;
     WC_DerCertList *caList = nullptr;
-    /* Keep the PKCS#8 header: it names the key algorithm. */
+    /* keep the PKCS#8 header for the key algorithm */
     result = wc_PKCS12_parse_ex(pkcs12, passPhrase.constData(), &keyDer,
                                 &keyDerSize, &certDer, &certDerSize, &caList,
                                 1);
@@ -379,8 +350,6 @@ bool X509CertificateWolfSSL::importPkcs12(
         return false;
     }
 
-    /* PrivateKeyInfo ::= SEQUENCE { version, AlgorithmIdentifier, OCTET STRING
-     * } */
     QByteArray pkcs8(reinterpret_cast<const char *>(keyDer),
                      qsizetype(keyDerSize));
     const auto wipe = qScopeGuard(
@@ -401,7 +370,7 @@ bool X509CertificateWolfSSL::importPkcs12(
     QSslKey privateKey;
     const QByteArray algorithm = algorithmItems.constFirst().toObjectId();
     if (algorithm == RSA_ENCRYPTION_OID) {
-        /* An RSAPrivateKey, as the OpenSSL backend returns it. */
+        /* RSAPrivateKey, as the OpenSSL backend */
         privateKey = QSslKey(items.at(2).value(), QSsl::Rsa, QSsl::Der,
                              QSsl::PrivateKey);
     } else if (algorithm == EC_ENCRYPTION_OID) {

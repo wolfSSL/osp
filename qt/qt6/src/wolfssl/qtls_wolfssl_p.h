@@ -52,13 +52,8 @@ QT_BEGIN_NAMESPACE
 
 namespace QTlsPrivate {
 
-/* TLS over TCP on top of wolfSSL's native API.
- *
- * wolfSSL reads and writes TLS records through the I/O callbacks (ioRecv(),
- * ioSend()), which talk to the plain QTcpSocket directly, like the Schannel
- * backend does. The callbacks never emit signals or close the socket: they
- * only record what happened, and transmit() reports it once the wolfSSL call
- * has returned. */
+/* The I/O callbacks use the QTcpSocket directly (as Schannel does) and
+ * never emit signals; transmit() reports what they recorded. */
 class TlsCryptographWolfSSL final : public TlsCryptograph,
                                     public WolfSSLCallbacks
 {
@@ -85,7 +80,7 @@ public:
     void transmit() override;
     bool hasUndecryptedData() const override;
 
-    /* Called from the wolfSSL callbacks (see qsslcontext_wolfssl.cpp). */
+    /* wolfSSL callbacks */
     int ioRecv(char *buf, int size) override;
     int ioSend(const char *buf, int size) override;
     int verifyCertificate(int preverify,
@@ -105,23 +100,19 @@ public:
                                     const char **cipherName) override;
 
 private:
-    /* The state is not derived from isEncrypted() alone, so that TLS 1.2
-     * renegotiation can be added later. */
     enum class HandshakeState {
-        Initial, /* no WOLFSSL object yet */
-        InProgress, /* wolfSSL_connect()/wolfSSL_accept() not finished */
-        Verifying, /* handshake done, waiting for the application (paused on
-                      sslErrors) */
-        Done, /* encrypted */
-        Renegotiating, /* reserved: TLS 1.2 renegotiation is refused for now */
+        Initial,
+        InProgress,
+        Verifying, /* paused on sslErrors */
+        Done,
+        Renegotiating, /* unused, renegotiation is refused */
     };
 
-    /* How the verify callback treats certificate errors. Only Collect is
-     * used: Qt's handshakeMustInterruptOnError() is OpenSSL-only in
-     * QtNetwork. */
+    /* Only Collect is used: handshakeMustInterruptOnError() is
+     * OpenSSL-only. */
     enum class VerifyMode {
-        Collect, /* record the error, let the handshake continue */
-        Interrupt, /* reserved: stop the handshake at the first error */
+        Collect,
+        Interrupt,
     };
 
     struct CertificateError
@@ -154,14 +145,12 @@ private:
     QSslSocketPrivate *d = nullptr;
 
     std::shared_ptr<QSslContext> sslContextPointer;
-    /* Set by checkSettingSslContext(): the context is shared with other
-     * sockets and kept when this socket starts a new connection. */
+    /* set by checkSettingSslContext(), kept across connections */
     bool sslContextIsShared = false;
     WOLFSSL *ssl = nullptr;
 
-    /* wolfSSL_connect()/wolfSSL_accept() is running. A slot connected to
-     * preSharedKeyAuthenticationRequired() may abort the socket meanwhile;
-     * the WOLFSSL object is then freed once wolfSSL has returned. */
+    /* A PSK slot may abort the socket inside wolfSSL_connect/accept();
+     * the WOLFSSL object is freed after wolfSSL returns. */
     bool inNativeHandshake = false;
     bool sslFreeDeferred = false;
     bool contextResetDeferred = false;
@@ -172,15 +161,14 @@ private:
     QList<CertificateError> certificateErrors;
     QList<QSslError> sslErrors;
 
-    /* Set by the I/O callbacks, examined by transmit(). */
+    /* set by the I/O callbacks */
     bool ioClosed = false;
     bool pendingSocketError = false;
 
     bool pendingNewSessionTicket = false;
 
-    /* TLS 1.3 external PSK. wolfSSL calls the callbacks several times per
-     * handshake (once per cipher suite, again for the binder); the
-     * application is asked once and the answer is kept here. */
+    /* wolfSSL asks for the TLS 1.3 PSK several times per handshake;
+     * the application is asked once. */
     struct Tls13Psk
     {
         bool asked = false;
@@ -189,8 +177,7 @@ private:
     };
     Tls13Psk tls13Psk;
 
-    /* Size of the decrypted-data buffer while wolfSSL_read() runs, see
-     * readThrottled(). */
+    /* see readThrottled() */
     qint64 bufferedBeforeRead = -1;
 
     bool inSetAndEmitError = false;

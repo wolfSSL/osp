@@ -34,7 +34,6 @@
 #include <algorithm>
 #include <cstring>
 
-/* wolfssl/options.h must come first, see qtlsbackend_wolfssl.cpp. */
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
@@ -46,26 +45,20 @@ using namespace Qt::StringLiterals;
 
 namespace {
 
-/* As in the OpenSSL backend: without an MTU hint and without a path MTU
- * from a connected socket, the handshake is fragmented for 576 bytes. */
+/* no hint and no path MTU, as the OpenSSL backend */
 constexpr quint16 defaultMtu = 576;
 
-/* The largest DTLS record (2^14 bytes of plaintext). Once the handshake is
- * done the MTU is raised to this: QDtls documents that the hint only
- * affects the handshake, and an application datagram must fit into one
- * UDP datagram, which is the application's business. wolfSSL would
- * otherwise refuse to send, and to receive, records larger than the MTU. */
+/* MTU after the handshake: the hint is for the handshake only, and
+ * wolfSSL refuses records larger than the MTU. */
 constexpr quint16 maxRecordMtu = 16384;
 
-/* DTLS record and handshake message headers (RFC 6347, 4.1 and 4.2.2). */
+/* RFC 6347, 4.1 and 4.2.2 */
 constexpr qsizetype recordHeaderSize = 13;
 constexpr qsizetype handshakeHeaderSize = 12;
 constexpr uchar handshakeRecord = 22;
 constexpr uchar clientHelloMessage = 1;
 
-/* A ClientHello larger than this is not reassembled. */
 constexpr quint32 maxClientHelloSize = maxRecordMtu - handshakeHeaderSize;
-/* Unfinished ClientHellos kept at once, and for how long. */
 constexpr qsizetype maxAssemblies = 16;
 constexpr qint64 assemblyTimeoutMs = 10000;
 
@@ -83,10 +76,7 @@ void appendUint(QByteArray *data, quint32 value, int size)
         data->append(char((value >> (8 * i)) & 0xff));
 }
 
-/* The default cookie secret: one random value per process, so that a
- * QDtlsClientVerifier and a server-side QDtls agree without the
- * application having to set GeneratorParameters (as in the OpenSSL
- * backend). */
+/* one per process, so the verifier and QDtls agree (as OpenSSL) */
 QByteArray fallbackSecret()
 {
     static const QByteArray secret = [] {
@@ -103,9 +93,7 @@ QByteArray fallbackSecret()
     return secret;
 }
 
-/* The peer's address and port as bytes. wolfSSL does not interpret them
- * (our I/O callbacks do the addressing), but uses them in the DTLS 1.2
- * cookie, so the cookie is bound to the peer as in the OpenSSL backend. */
+/* only used in the cookie, which binds it to the peer */
 QByteArray peerBytes(const QHostAddress &address, quint16 port)
 {
     QByteArray data;
@@ -128,9 +116,7 @@ bool isWantReadOrWrite(int error)
 
 extern "C" int q_wolfssl_dtls_hello_verified(WOLFSSL *, void *ctx)
 {
-    /* The cookie is good: that is all QDtlsClientVerifier wants to know.
-     * Stop before the rest of the ClientHello is processed (cipher suites
-     * and so on, for which the verifier has no certificate). */
+    /* good cookie: stop here, the verifier has no certificate */
     *static_cast<bool *>(ctx) = true;
     return -1;
 }
@@ -147,7 +133,7 @@ namespace dtlswolfssl {
 
 DtlsState::~DtlsState()
 {
-    /* The callbacks point to this object: free the WOLFSSL first. */
+    /* the callbacks point to this object */
     reset();
 }
 
@@ -163,9 +149,7 @@ bool DtlsState::init(QDtlsBasePrivate *dtlsBase, QUdpSocket *socket,
         return false;
 
     dgram = receivedMessage;
-    /* The first datagram, a ClientHello on the server side, may be larger
-     * than our MTU guess, and wolfSSL's receive buffer follows the MTU.
-     * Also for the stateless cookie checks before any handshake step. */
+    /* wolfSSL's receive buffer follows the MTU */
     if (dgram.size() > mtu)
         setMtu(int(qMin(dgram.size(), qsizetype(maxRecordMtu))));
     if (remote != remoteAddress || port != remotePort)
@@ -223,8 +207,6 @@ bool DtlsState::initTls(QDtlsBasePrivate *dtlsBase)
     }
 
     if (!tlsContext) {
-        /* The CA certificates are in the configuration already; wolfSSL
-         * never loads roots on demand. */
         auto context = QSslContext::sharedFromConfiguration(
                 dtlsBase->mode, configuration, false);
         if (context->error() != QSslError::NoError) {
@@ -247,21 +229,15 @@ bool DtlsState::initTls(QDtlsBasePrivate *dtlsBase)
     wolfSSL_SetIOWriteCtx(ssl, callbacks);
     wolfSSL_SetCertCbCtx(ssl, callbacks);
 
-    /* Required: without it wolfSSL takes WANT_READ from the receive
-     * callback as an expired retransmission timer. */
+    /* else WANT_READ counts as a retransmission timeout */
     wolfSSL_dtls_set_using_nonblock(ssl, 1);
 
-    /* No renegotiation, as for TLS (and as OpenSSL's QDtls never asks
-     * for one). */
     wolfSSL_set_options(ssl, WOLFSSL_OP_NO_RENEGOTIATION);
 
     if (dtlsBase->mode == QSslSocket::SslServerMode) {
         if (cookieVerifier || configuration.dtlsCookieVerificationEnabled()) {
-            /* wolfSSL: the DTLS 1.2 cookie is HMAC-SHA256 over the peer and
-             * parts of the ClientHello, keyed with this secret. The hash
-             * cannot be chosen, so GeneratorParameters::hash is kept but
-             * not used. The cookie is only checked by the server that made
-             * it, so this does not matter to the client. */
+            /* wolfSSL: the cookie is always HMAC-SHA256;
+             * GeneratorParameters::hash is not used. */
             const QByteArray &secret = dtlsBase->secret;
             if (secret.isEmpty()
                 || wolfSSL_DTLS_SetCookieSecret(
@@ -293,7 +269,6 @@ void DtlsState::setLinkMtu(QDtlsBasePrivate *dtlsBase, bool handshakeDone)
         linkMtu = dtlsBase->mtuHint;
         if (!linkMtu && udpSocket
             && udpSocket->state() == QAbstractSocket::ConnectedState) {
-            /* A connected socket may know the path MTU (IP_MTU). */
             const QVariant value = udpSocket->socketOption(
                     QAbstractSocket::PathMtuSocketOption);
             bool ok = false;
@@ -322,15 +297,12 @@ void DtlsState::setMtu(int newMtu)
 
 int DtlsState::ioRecv(char *buf, int size)
 {
-    /* Runs inside a wolfSSL call: no signals. One datagram, in one piece,
-     * or nothing. */
+    /* one whole datagram or nothing */
     if (dgram.isEmpty())
         return WOLFSSL_CBIO_ERR_WANT_READ;
 
     if (dgram.size() > size) {
-        /* wolfSSL's receive buffer is the MTU plus a margin. Cutting the
-         * datagram would only produce a broken record: drop it, as if it
-         * had been lost. */
+        /* too large for wolfSSL's buffer: drop it as lost */
         qCDebug(lcTlsBackendWolfSSL) << "Dropped a datagram of" << dgram.size()
                                      << "bytes, larger than" << size;
         dgram.clear();
@@ -357,9 +329,7 @@ int DtlsState::ioSend(const char *buf, int size)
         written = udpSocket->writeDatagram(datagram, remoteAddress, remotePort);
 
     if (written < 0) {
-        /* UDP: treat the datagram as lost, so that wolfSSL's state stays
-         * consistent (a handshake flight is retransmitted later). The
-         * caller reports the socket error once wolfSSL has returned. */
+        /* treat as lost; the flight is retransmitted */
         writeFailed = true;
     }
     return size;
@@ -367,8 +337,7 @@ int DtlsState::ioSend(const char *buf, int size)
 
 int DtlsState::verifyCertificate(int preverify, WOLFSSL_X509_STORE_CTX *store)
 {
-    /* Collect the errors and let the handshake continue; QDtls decides
-     * after the handshake, like the OpenSSL backend. */
+    /* collect; checked after the handshake */
     if (preverify && store->error == 0)
         return 1;
 
@@ -409,8 +378,7 @@ ClientHelloAssembler::Result ClientHelloAssembler::add(
 {
     Q_ASSERT(hello);
 
-    /* Collect the fragments first: if any record in the datagram is
-     * something else, the datagram goes to wolfSSL unchanged. */
+    /* any other record: pass the datagram on unchanged */
     struct Fragment
     {
         const uchar *record;
@@ -444,8 +412,6 @@ ClientHelloAssembler::Result ClientHelloAssembler::add(
         pos += recordHeaderSize + recordSize;
     }
 
-    /* Forget unfinished ClientHellos after a while, and the oldest one
-     * when too many peers send fragments at once. */
     assemblies.removeIf([](const Assembly &a) {
         return a.age.hasExpired(assemblyTimeoutMs);
     });
@@ -468,7 +434,6 @@ ClientHelloAssembler::Result ClientHelloAssembler::add(
     for (const Fragment &f : std::as_const(fragments)) {
         if (a.received.isEmpty() || f.seq != a.messageSeq
             || f.length != quint32(a.body.size())) {
-            /* A new ClientHello from this peer: start again. */
             a.messageSeq = f.seq;
             a.body = QByteArray(qsizetype(f.length), '\0');
             a.received = QBitArray(qsizetype(f.length));
@@ -484,8 +449,7 @@ ClientHelloAssembler::Result ClientHelloAssembler::add(
                 --a.missing;
             }
         }
-        /* The latest record's version and sequence number: wolfSSL
-         * answers with the sequence number of the ClientHello record. */
+        /* wolfSSL answers with the record's sequence number */
         a.recordHeader = QByteArray(
                 reinterpret_cast<const char *>(f.record),
                 recordHeaderSize - 2);
@@ -546,12 +510,10 @@ bool QDtlsClientVerifierWolfSSL::verifyClient(QUdpSocket *socket,
         return false;
     }
 
-    /* The check is stateless: a new WOLFSSL object for every datagram, on
-     * the same context. A HelloVerifyRequest goes out through ioSend(). */
+    /* stateless: a new WOLFSSL for every datagram */
     dtls.resetConnection();
     if (!dtls.init(this, socket, address, port, hello))
         return false;
-    /* The secret may have changed since the last call. */
     if (secret.isEmpty()
         || wolfSSL_DTLS_SetCookieSecret(
                    dtls.ssl,
@@ -564,9 +526,7 @@ bool QDtlsClientVerifierWolfSSL::verifyClient(QUdpSocket *socket,
         return false;
     }
 
-    /* Like DTLSv1_listen() in the OpenSSL backend, only the cookie is
-     * checked: without one, or with a wrong one, wolfSSL answers with a
-     * HelloVerifyRequest; with a good one it calls us back, and we stop. */
+    /* only the cookie is checked, like DTLSv1_listen() */
     bool verified = false;
     wolfDTLS_SetChGoodCb(dtls.ssl, q_wolfssl_dtls_hello_verified, &verified);
     wolfSSL_accept(dtls.ssl);
@@ -574,7 +534,6 @@ bool QDtlsClientVerifierWolfSSL::verifyClient(QUdpSocket *socket,
     dtls.resetConnection();
 
     if (writeFailed) {
-        /* The HelloVerifyRequest could not be sent. */
         setDtlsError(QDtlsError::UnderlyingSocketError,
                      socket->errorString());
         return false;
@@ -583,8 +542,7 @@ bool QDtlsClientVerifierWolfSSL::verifyClient(QUdpSocket *socket,
         verifiedClientHello = hello;
         return true;
     }
-    /* Not verified yet, or not a ClientHello at all. It's UDP: ignore the
-     * datagram without an error, as the OpenSSL backend does. */
+    /* ignored without an error, as the OpenSSL backend */
     return false;
 }
 
@@ -696,7 +654,6 @@ bool QDtlsPrivateWolfSSL::startHandshake(QUdpSocket *socket,
     if (mode == QSslSocket::SslServerMode
         && helloAssembler.add(dgram, remoteAddress, remotePort, &hello)
                 == dtlswolfssl::ClientHelloAssembler::Incomplete) {
-        /* The rest of the ClientHello comes with continueHandshake(). */
         handshakeState = QDtls::HandshakeInProgress;
         dtls.certificateErrors.clear();
         tlsErrors.clear();
@@ -708,10 +665,7 @@ bool QDtlsPrivateWolfSSL::startHandshake(QUdpSocket *socket,
 
     if (mode == QSslSocket::SslServerMode
         && dtlsConfiguration.dtlsCookieVerificationEnabled()) {
-        /* QDtlsClientVerifier has checked this ClientHello; check it again
-         * here, without sending anything: sending a HelloVerifyRequest is
-         * the verifier's job. On success wolfSSL has taken the ClientHello
-         * and wolfSSL_accept() goes on from there. */
+        /* verified by QDtlsClientVerifier: check again, send nothing */
         dtls.writeSuppressed = true;
         const int ret = wolfDTLS_accept_stateless(dtls.ssl);
         dtls.writeSuppressed = false;
@@ -722,7 +676,6 @@ bool QDtlsPrivateWolfSSL::startHandshake(QUdpSocket *socket,
             dtls.reset();
             return false;
         }
-        /* The ClientHello must not be read a second time. */
         dtls.dgram.clear();
     }
 
@@ -761,9 +714,7 @@ bool QDtlsPrivateWolfSSL::doHandshakeStep()
 {
     Q_ASSERT(dtls.ssl);
 
-    /* Never refuse the peer's datagram for being larger than our MTU guess
-     * (wolfSSL's receive buffer follows the MTU): the path evidently
-     * carries it. */
+    /* the path carries the peer's datagram size */
     if (dtls.dgram.size() > dtls.mtu)
         dtls.setMtu(int(qMin(dtls.dgram.size(), qsizetype(maxRecordMtu))));
 
@@ -776,7 +727,6 @@ bool QDtlsPrivateWolfSSL::doHandshakeStep()
     }
 
     if (resetDeferred) {
-        /* Aborted from a slot connected to pskRequired(). */
         resetDeferred = false;
         dtls.reset();
         return false;
@@ -785,8 +735,6 @@ bool QDtlsPrivateWolfSSL::doHandshakeStep()
     if (result != WOLFSSL_SUCCESS) {
         const int error = wolfSSL_get_error(dtls.ssl, result);
         if (isWantReadOrWrite(error)) {
-            /* The handshake is not complete yet. A datagram the socket
-             * refused counts as lost: the timer retransmits it. */
             startTimeout();
             return true;
         }
@@ -819,8 +767,7 @@ bool QDtlsPrivateWolfSSL::doHandshakeStep()
         return true;
     }
 
-    /* As with OpenSSL, our Finished has been sent already: the peer may
-     * consider the handshake done. abortHandshake() sends close_notify. */
+    /* our Finished is out; abortHandshake() sends close_notify */
     setDtlsError(QDtlsError::PeerVerificationError,
                  QDtls::tr("Peer verification failed"));
     handshakeState = QDtls::PeerVerificationFailed;
@@ -833,7 +780,6 @@ void QDtlsPrivateWolfSSL::startTimeout()
         timeoutHandler = std::make_unique<TimeoutHandler>();
         timeoutHandler->dtlsConnection = this;
     }
-    /* wolfSSL's current retransmission timeout, in seconds. */
     timeoutHandler->start(wolfSSL_dtls_get_current_timeout(dtls.ssl) * 1000);
 }
 
@@ -845,8 +791,7 @@ bool QDtlsPrivateWolfSSL::handleTimeout(QUdpSocket *socket)
     clearDtlsError();
     dtls.udpSocket = socket;
 
-    /* Retransmits the last flight and doubles the timeout. It fails once
-     * the timeout would exceed wolfSSL's maximum (64 seconds). */
+    /* fails after wolfSSL's maximum timeout (64 s) */
     if (wolfSSL_dtls_got_timeout(dtls.ssl) != WOLFSSL_SUCCESS) {
         const int error = wolfSSL_get_error(dtls.ssl, WOLFSSL_FATAL_ERROR);
         setDtlsError(QDtlsError::TlsFatalError,
@@ -887,7 +832,6 @@ void QDtlsPrivateWolfSSL::abortHandshake(QUdpSocket *socket)
     clearDtlsError();
 
     if (handshakeState == QDtls::PeerVerificationFailed) {
-        /* The handshake did complete: tell the peer we are leaving. */
         connectionEncrypted = true;
         sendShutdownAlert(socket);
     } else {
@@ -955,7 +899,6 @@ qint64 QDtlsPrivateWolfSSL::writeDatagramEncrypted(QUdpSocket *socket,
     switch (error) {
     case WOLFSSL_ERROR_WANT_READ:
     case WOLFSSL_ERROR_WANT_WRITE:
-        /* No error: the application may try again. */
         break;
     case WOLFSSL_ERROR_ZERO_RETURN:
         connectionWasShutdown = true;
@@ -965,8 +908,7 @@ qint64 QDtlsPrivateWolfSSL::writeDatagramEncrypted(QUdpSocket *socket,
         dtls.reset();
         break;
     default:
-        /* For example DTLS_SIZE_ERROR, a datagram larger than a record.
-         * The connection is still usable, as with OpenSSL. */
+        /* e.g. DTLS_SIZE_ERROR; the connection stays usable */
         setDtlsError(QDtlsError::TlsFatalError,
                      QDtls::tr("Error while writing: %1")
                              .arg(QTlsBackendWolfSSL::errorString(error)));
@@ -988,7 +930,6 @@ QByteArray QDtlsPrivateWolfSSL::decryptDatagram(QUdpSocket *socket,
 
     clearDtlsError();
 
-    /* A record never decrypts to more than it is long. */
     QByteArray dgram(tlsdgram.size(), Qt::Uninitialized);
     const int read = wolfSSL_read(dtls.ssl, dgram.data(), int(dgram.size()));
     if (read > 0) {
@@ -1001,8 +942,6 @@ QByteArray QDtlsPrivateWolfSSL::decryptDatagram(QUdpSocket *socket,
     switch (error) {
     case WOLFSSL_ERROR_WANT_READ:
     case WOLFSSL_ERROR_WANT_WRITE:
-        /* A handshake retransmission, a record wolfSSL dropped (DTLS
-         * ignores bad records) or one without application data. */
         return dgram;
     case WOLFSSL_ERROR_ZERO_RETURN:
         connectionWasShutdown = true;
@@ -1038,10 +977,8 @@ unsigned QDtlsPrivateWolfSSL::pskClientCallback(const char *hint,
         pskAuthenticator.swap(authenticator);
     }
 
-    /* Asked synchronously, from inside the handshake, as with OpenSSL. */
     emit q->pskRequired(&pskAuthenticator);
 
-    /* No PSK set? Return 0 to make the handshake fail. */
     if (pskAuthenticator.preSharedKey().isEmpty())
         return 0;
 
@@ -1091,7 +1028,6 @@ bool QDtlsPrivateWolfSSL::verifyPeer()
 
     const auto peerCertificateChain = dtlsConfiguration.peerCertificateChain();
 
-    /* Errors collected by the verify callback during the handshake. */
     QList<QSslError> chainErrors;
     for (const auto &error : std::as_const(dtls.certificateErrors)) {
         const QSslError sslError(
@@ -1103,7 +1039,6 @@ bool QDtlsPrivateWolfSSL::verifyPeer()
     }
     X509CertificateWolfSSL::addValidityErrors(&chainErrors);
 
-    /* Check the whole chain for blacklisting (including the root). */
     for (const QSslCertificate &cert : peerCertificateChain) {
         if (QSslCertificatePrivate::isBlacklisted(cert))
             errors << QSslError(QSslError::CertificateBlacklisted, cert);
@@ -1113,8 +1048,6 @@ bool QDtlsPrivateWolfSSL::verifyPeer()
     if (peerCertificate.isNull()) {
         errors << QSslError(QSslError::NoPeerCertificate);
     } else if (mode == QSslSocket::SslClientMode) {
-        /* As in the OpenSSL backend: the verification name, or the name the
-         * socket was connected with. */
         QString name = peerVfyName;
         if (name.isEmpty()) {
             Q_ASSERT(dtls.udpSocket);
@@ -1136,8 +1069,7 @@ void QDtlsPrivateWolfSSL::storePeerCertificates()
     if (!dtls.ssl)
         return;
 
-    /* Needs SESSION_CERTS. The chain starts with the peer's certificate,
-     * for clients and servers alike. */
+    /* needs --enable-sessioncerts */
     QList<QSslCertificate> chain;
     if (WOLFSSL_X509_CHAIN *peerChain = wolfSSL_get_peer_chain(dtls.ssl)) {
         const int count = wolfSSL_get_chain_count(peerChain);
@@ -1161,7 +1093,6 @@ void QDtlsPrivateWolfSSL::storePeerCertificates()
 
 bool QDtlsPrivateWolfSSL::tlsErrorsWereIgnored() const
 {
-    /* All errors must be in the list given to ignoreVerificationErrors(). */
     for (const QSslError &error : tlsErrors) {
         if (!tlsErrorsToIgnore.contains(error))
             return false;

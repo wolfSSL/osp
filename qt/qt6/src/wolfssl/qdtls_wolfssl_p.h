@@ -61,19 +61,15 @@ class QUdpSocket;
 
 namespace dtlswolfssl {
 
-/* wolfSSL ignores a fragmented DTLS 1.2 ClientHello: a server that has
- * not verified the client yet keeps no state for it. OpenSSL clients that
- * cannot query the path MTU (on macOS, for example) fragment theirs for a
- * 256-byte link, though, as do clients with a small MTU hint. The
- * assembler collects the fragments of one ClientHello at a time and gives
- * the whole message to wolfSSL as one record. */
+/* wolfSSL drops a fragmented ClientHello before the cookie exchange, but
+ * OpenSSL clients without a path MTU (macOS) fragment it. Reassemble it. */
 class ClientHelloAssembler
 {
 public:
     enum Result {
-        NotFragmented, /* not a ClientHello fragment: use the datagram */
-        Incomplete,    /* fragment stored, more to come */
-        Complete       /* *hello is the reassembled datagram */
+        NotFragmented,
+        Incomplete,
+        Complete
     };
 
     Result add(const QByteArray &dgram, const QHostAddress &address,
@@ -81,9 +77,7 @@ public:
     void clear();
 
 private:
-    /* One ClientHello being reassembled. QDtlsClientVerifier sees
-     * datagrams from many clients, so there is one per peer, a bounded
-     * number of them, and they expire. */
+    /* one per peer, bounded and expiring */
     struct Assembly
     {
         QHostAddress peerAddress;
@@ -98,12 +92,8 @@ private:
     QList<Assembly> assemblies;
 };
 
-/* One WOLFSSL object and the datagram I/O bridge around it, shared by
- * QDtls and QDtlsClientVerifier (like DtlsState in the OpenSSL backend).
- *
- * wolfSSL reads the datagram being processed (the one given to
- * doHandshake() or decryptDatagram()) through ioRecv(), in one piece, and
- * every ioSend() is one datagram written to the QUdpSocket. */
+/* WOLFSSL plus datagram I/O, shared by QDtls and QDtlsClientVerifier.
+ * ioRecv() returns the current datagram, each ioSend() writes one. */
 class DtlsState final : public QTlsPrivate::WolfSSLCallbacks
 {
 public:
@@ -114,9 +104,7 @@ public:
     bool init(QDtlsBasePrivate *dtlsBase, QUdpSocket *socket,
               const QHostAddress &remote, quint16 port,
               const QByteArray &receivedMessage);
-    /* Frees the WOLFSSL object, keeps the context. */
-    void resetConnection();
-    /* Frees both. */
+    void resetConnection(); /* keeps the context */
     void reset();
 
     int ioRecv(char *buf, int size) override;
@@ -129,7 +117,6 @@ public:
     unsigned pskServerTlsCallback(const char *identity, unsigned char *psk,
                                   unsigned maxPskLen) override;
 
-    /* Path MTU for the handshake, or the largest record afterwards. */
     void setLinkMtu(QDtlsBasePrivate *dtlsBase, bool handshakeDone);
     void setMtu(int newMtu);
 
@@ -150,12 +137,9 @@ public:
     QList<CertificateError> certificateErrors;
     int mtu = 0;
 
-    /* Set while the server checks a ClientHello with a cookie that
-     * QDtlsClientVerifier has already verified: nothing is sent then. */
+    /* replaying a ClientHello already verified by the cookie verifier */
     bool writeSuppressed = false;
-    /* Set by ioSend() when the socket refused a datagram. */
     bool writeFailed = false;
-    /* QDtlsClientVerifier: always check cookies. */
     bool cookieVerifier = false;
 
     QDtlsPrivateWolfSSL *dtlsPrivate = nullptr;
@@ -167,8 +151,7 @@ private:
 
 } /* namespace dtlswolfssl */
 
-/* The trick with the 'right' ancestor overriding some shared virtual
- * functions is intentional, as in the OpenSSL backend. */
+/* dominance warning is intended, as in the OpenSSL backend */
 QT_WARNING_PUSH
 QT_WARNING_DISABLE_MSVC(4250)
 
@@ -234,7 +217,6 @@ private:
                                const QByteArray &tlsdgram) override;
 
 public:
-    /* Called from DtlsState's PSK callbacks. */
     unsigned pskClientCallback(const char *hint, char *identity,
                                unsigned maxIdentityLen, unsigned char *psk,
                                unsigned maxPskLen);
@@ -252,13 +234,9 @@ private:
     void resetDtls();
 
     dtlswolfssl::DtlsState dtls;
-    /* Server: a fragmented ClientHello (see ClientHelloAssembler). */
     dtlswolfssl::ClientHelloAssembler helloAssembler;
 
-    /* QUdpSocket is non-blocking and wolfSSL does not know when a
-     * retransmission is due; the timer tells the application
-     * (handshakeTimeout()), which then calls handleTimeout(). The delay is
-     * wolfSSL's own (1 second, doubled by every retransmission). */
+    /* emits handshakeTimeout() after wolfSSL's retransmission delay */
     struct TimeoutHandler : QObject
     {
         void start(int timeoutMs);
@@ -275,12 +253,10 @@ private:
     QList<QSslError> tlsErrors;
     QList<QSslError> tlsErrorsToIgnore;
     bool connectionEncrypted = false;
-    /* Created lazily, in case QDtls is moved to another thread. */
+    /* lazy: QDtls may move to another thread */
     std::unique_ptr<TimeoutHandler> timeoutHandler;
     bool connectionWasShutdown = false;
-    /* wolfSSL_connect()/wolfSSL_accept() is running. A slot connected to
-     * pskRequired() may call abortHandshake() meanwhile; the WOLFSSL object
-     * is then freed once wolfSSL has returned. */
+    /* a pskRequired() slot may abort inside wolfSSL_connect/accept() */
     bool inNativeHandshake = false;
     bool resetDeferred = false;
     QSslPreSharedKeyAuthenticator pskAuthenticator;

@@ -25,7 +25,6 @@
 
 #include <QtCore/qscopeguard.h>
 
-/* wolfssl/options.h must come first, see qtlsbackend_wolfssl.cpp. */
 #include <wolfssl/options.h>
 #include <wolfssl/wolfcrypt/aes.h>
 #include <wolfssl/wolfcrypt/asn_public.h>
@@ -80,8 +79,7 @@ int keySize(Cipher cipher)
     Q_UNREACHABLE_RETURN(0);
 }
 
-/* Runs the block cipher in CBC mode over 'in' (a multiple of the block
- * size) and writes the result to 'out', which has the same size. */
+/* 'in' is a multiple of the block size */
 bool cbc(Cipher cipher, const QByteArray &key, const QByteArray &iv,
          bool encrypt, const QByteArray &in, QByteArray *out)
 {
@@ -125,8 +123,7 @@ bool cbc(Cipher cipher, const QByteArray &key, const QByteArray &iv,
     case Cipher::Rc2Cbc:
 #ifdef WC_RC2
     {
-        /* As with OpenSSL's EVP_CTRL_SET_RC2_KEY_BITS: the effective key
-         * length is the length of the key. */
+        /* effective key bits = key length, as OpenSSL */
         Rc2 rc2;
         result = wc_Rc2SetKey(&rc2, bytes(key), word32(key.size()), bytes(iv),
                               word32(key.size() * 8));
@@ -185,8 +182,7 @@ bool cbc(Cipher cipher, const QByteArray &key, const QByteArray &iv,
     return result == 0;
 }
 
-/* Same contract as the other backends: CBC with PKCS#7 padding, which
- * encrypt() adds and decrypt() removes. An empty result means failure. */
+/* CBC with PKCS#7 padding; empty on failure */
 QByteArray doCrypt(Cipher cipher, const QByteArray &data, const QByteArray &key,
                    const QByteArray &iv, bool encrypt)
 {
@@ -207,7 +203,6 @@ QByteArray doCrypt(Cipher cipher, const QByteArray &data, const QByteArray &key,
 
     QByteArray output(input.size(), Qt::Uninitialized);
     const bool ok = cbc(cipher, key, iv, encrypt, input, &output);
-    /* The plain text may be a private key. */
     const auto wipe = qScopeGuard([&] {
         wc_ForceZero(encrypt ? input.data() : output.data(),
                   word32(encrypt ? input.size() : output.size()));
@@ -234,10 +229,8 @@ void TlsKeyWolfSSL::decodeDer(KeyType type, KeyAlgorithm algorithm,
                               const QByteArray &passPhrase, bool deepClear)
 {
 #if !defined(NO_PWDBASED) && defined(HAVE_PKCS8)
-    /* isEncryptedPkcs8() is TlsKeyBase's. */
     if (type == QSsl::PrivateKey && isEncryptedPkcs8(der)) {
-        /* wc_DecryptPKCS8Key() decrypts in place and returns the length of
-         * the PrivateKeyInfo. */
+        /* decrypts in place */
         QByteArray decrypted = der;
         const auto wipe = qScopeGuard([&decrypted] {
             wc_ForceZero(decrypted.data(), size_t(decrypted.size()));
@@ -251,8 +244,7 @@ void TlsKeyWolfSSL::decodeDer(KeyType type, KeyAlgorithm algorithm,
                                      {}, deepClear);
             return;
         }
-        /* Wrong pass phrase or a scheme wolfCrypt does not know; let the
-         * generic code try. */
+        /* fall back to the generic code */
     }
 #endif
     TlsKeyGeneric::decodeDer(type, algorithm, der, passPhrase, deepClear);

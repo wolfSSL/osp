@@ -42,10 +42,7 @@
 
 #include <algorithm>
 
-/* wolfssl/options.h must be included before any other wolfSSL header, so that
- * the library and the plugin agree on the configuration (struct layouts depend
- * on it). Only the native API is used; never include the wolfssl/openssl
- * headers. */
+/* options.h first: struct layouts depend on it */
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
 #include <wolfssl/version.h>
@@ -54,7 +51,7 @@
 #include <wolfssl/wolfcrypt/error-crypt.h>
 
 #ifdef Q_OS_WIN
-/* After the wolfSSL headers: wincrypt.h defines names such as X509_NAME. */
+/* after wolfSSL: wincrypt.h defines X509_NAME */
 #include "../shared/qwincrypt_p.h"
 #endif
 
@@ -73,9 +70,7 @@ Q_LOGGING_CATEGORY(lcTlsBackendWolfSSL, "qt.tlsbackend.wolfssl");
 
 QTlsBackendWolfSSL::QTlsBackendWolfSSL()
 {
-    /* wolfSSL_Init() is reference counted and balanced by wolfSSL_Cleanup()
-     * in the destructor, so other users of wolfSSL in the same process are
-     * not affected. */
+    /* reference counted, balanced in the destructor */
     m_libraryInitialized = wolfSSL_Init() == WOLFSSL_SUCCESS;
     if (!m_libraryInitialized)
         qCWarning(lcTlsBackendWolfSSL,
@@ -120,10 +115,7 @@ QString QTlsBackendWolfSSL::backendName() const
 
 QList<QSsl::SslProtocol> QTlsBackendWolfSSL::supportedProtocols() const
 {
-    /* TLS 1.2 and TLS 1.3 only; the configure test rejects wolfSSL builds
-     * without either of them. TlsV1_0OrLater and TlsV1_1OrLater negotiate
-     * TLS 1.2 or later. DTLS is DTLS 1.2 only; DtlsV1_0OrLater negotiates
-     * DTLS 1.2. */
+    /* TLS 1.2/1.3 and DTLS 1.2 only; "1.0 or later" means 1.2 or later */
 QT_WARNING_PUSH
 QT_WARNING_DISABLE_DEPRECATED
     return {
@@ -149,8 +141,7 @@ QList<QSsl::SupportedFeature> QTlsBackendWolfSSL::supportedFeatures() const
     QList<QSsl::SupportedFeature> features;
 #ifdef HAVE_ALPN
     features << QSsl::SupportedFeature::ClientSideAlpn;
-    /* wolfSSL: no ALPN select callback without OPENSSL_ALL; a server picks the
-     * first of the client's protocols that is in its own list. */
+    /* wolfSSL picks the match itself (no select callback) */
     features << QSsl::SupportedFeature::ServerSideAlpn;
 #endif
 #ifndef NO_PSK
@@ -160,9 +151,7 @@ QList<QSsl::SupportedFeature> QTlsBackendWolfSSL::supportedFeatures() const
     features << QSsl::SupportedFeature::SessionTicket;
 #endif
     features << QSsl::SupportedFeature::CertificateVerification;
-    /* Not supported: OCSP (out of scope), Alerts, and interrupting the
-     * handshake on verification errors (QtNetwork only supports the latter
-     * with OpenSSL). */
+    /* no OCSP, Alerts or InterruptOnError */
     return features;
 }
 
@@ -183,9 +172,7 @@ QList<QSsl::ImplementedClass> QTlsBackendWolfSSL::implementedClasses() const
 
 void QTlsBackendWolfSSL::ensureInitialized() const
 {
-    /* Same pattern as the OpenSSL backend: setDefaultSupportedCiphers() can
-     * call back into ensureInitialized() on the same thread, hence the
-     * recursive mutex and the "started" flag. */
+    /* recursive: setDefaultSupportedCiphers() calls back into here */
     Q_CONSTINIT static bool initializationStarted = false;
     Q_CONSTINIT static QAtomicInt initialized = Q_BASIC_ATOMIC_INITIALIZER(0);
     Q_CONSTINIT static QRecursiveMutex initMutex;
@@ -199,7 +186,6 @@ void QTlsBackendWolfSSL::ensureInitialized() const
     initializationStarted = true;
     auto guard = qScopeGuard([] { initialized.storeRelease(1); });
 
-    /* The suites compiled into wolfSSL, in its order of preference. */
     QByteArray names(8192, Qt::Uninitialized);
     if (wolfSSL_get_ciphers(names.data(), int(names.size()))
         != WOLFSSL_SUCCESS) {
@@ -216,16 +202,12 @@ void QTlsBackendWolfSSL::ensureInitialized() const
         if (cipher.isNull())
             continue;
         ciphers << cipher;
-        /* Keep pre-RFC 7905 ChaCha20 suites and NULL ciphers out of the
-         * defaults; they are still available on request. */
+        /* no draft ChaCha20 or NULL suites by default */
         if (!name.endsWith("-OLD"_L1) && !name.contains("NULL"_L1))
             defaultCiphers << cipher;
     }
 
-    /* wolfSSL_get_ciphers() lists the suites in the order they are compiled
-     * in, not by preference, and a cipher list given to wolfSSL is used in
-     * the order given. Put the strongest first: TLS 1.3, then forward-secret
-     * AEAD suites, then CBC suites, PSK-only suites last. */
+    /* wolfSSL lists suites in build order; put the strongest first */
     const auto rank = [](const QSslCipher &cipher) {
         const QString name = cipher.name();
         if (cipher.protocol() == QSsl::TlsV1_3)
@@ -252,7 +234,6 @@ void QTlsBackendWolfSSL::ensureInitialized() const
     setDefaultSupportedCiphers(ciphers);
     setDefaultCiphers(defaultCiphers);
 #if QT_CONFIG(wolfssl_dtls)
-    /* DTLS 1.2: the same suites without TLS 1.3. */
     QList<QSslCipher> dtlsCiphers = defaultCiphers;
     dtlsCiphers.removeIf([](const QSslCipher &cipher) {
         return cipher.protocol() == QSsl::TlsV1_3;
@@ -262,28 +243,18 @@ void QTlsBackendWolfSSL::ensureInitialized() const
 
     resetDefaultEllipticCurves();
 
-    /* Load the system CA certificates up front, as the OpenSSL backend does
-     * when it cannot load them on demand. wolfSSL has no native lookup of a
-     * missing issuer at verification time (OpenSSL's hashed directories), so
-     * root certificates are never loaded on demand; see
-     * QSslContext::init(). */
+    /* wolfSSL cannot look up a missing issuer, so load all roots now */
     setDefaultCaCertificates(systemCaCertificates());
 }
 
 QList<QSslCertificate> QTlsBackendWolfSSL::systemCaCertificates() const
 {
-    /* Qt reads the system stores itself, not
-     * wolfSSL_CTX_load_system_CA_certs(), so that they also show up in
-     * QSslConfiguration::systemCaCertificates() and are used by
-     * QSslCertificate::verify(). */
+    /* not wolfSSL_CTX_load_system_CA_certs(): Qt must see the list */
     QList<QSslCertificate> systemCerts;
 #if defined(Q_OS_DARWIN)
-    /* Trusted roots of the user, admin and system keychain domains (macOS
-     * only; the list is empty on iOS, as in the other backends). */
     systemCerts = QTlsPrivate::systemCaCertificates();
 #elif defined(Q_OS_WIN)
-    /* The ROOT store of the current user, which includes the roots of the
-     * local machine. */
+    /* includes the local machine's roots */
     const auto hSystemStore = QHCertStorePointer(
             CertOpenStore(CERT_STORE_PROV_SYSTEM, 0, 0,
                           CERT_STORE_READONLY_FLAG
@@ -302,7 +273,6 @@ QList<QSslCertificate> QTlsBackendWolfSSL::systemCaCertificates() const
         }
     }
 #elif defined(Q_OS_UNIX) && !defined(Q_OS_ANDROID)
-    /* Bundle files outside the directories below. */
     QSet<QString> certFiles = {
         u"/etc/pki/tls/certs/ca-bundle.crt"_s,
         u"/usr/local/share/certs/ca-root-nss.crt"_s
@@ -313,23 +283,20 @@ QList<QSslCertificate> QTlsBackendWolfSSL::systemCaCertificates() const
         for (const auto &dirEntry : QDirListing(QString::fromLocal8Bit(
                                                         directory),
                                                 nameFilters)) {
-            /* The directories hold symlinks (hashed names) to the same
-             * files; the canonical path keeps one entry per file. */
+            /* skip the hashed symlinks */
             certFiles.insert(dirEntry.canonicalFilePath());
         }
     }
     for (const QString &file : std::as_const(certFiles))
         systemCerts.append(QSslCertificate::fromPath(file, QSsl::Pem));
 #endif
-    /* TLSTODO: Android (the OpenSSL backend asks the Java KeyStore). */
+    /* TLSTODO: Android */
     return systemCerts;
 }
 
 QString QTlsBackendWolfSSL::errorString(int errorCode)
 {
     char buffer[WOLFSSL_MAX_ERROR_SZ] = {};
-    /* wolfSSL's error codes are negative; the function takes them as
-     * unsigned long and converts them back. */
     wolfSSL_ERR_error_string_n(static_cast<unsigned long>(errorCode), buffer,
                                sizeof buffer);
     return QString::fromLatin1(buffer) + " ("_L1 + QString::number(errorCode)
@@ -338,9 +305,7 @@ QString QTlsBackendWolfSSL::errorString(int errorCode)
 
 QSslCipher QTlsBackendWolfSSL::ciphersuiteFromName(QLatin1StringView name)
 {
-    /* wolfSSL names: "TLS13-<ENC>-<HASH>" for TLS 1.3, and
-     * "[<KX>-][<AU>-]<ENC>[-<MODE>]-<HASH>" for TLS 1.2, with an optional
-     * "-OLD" suffix for draft ChaCha20 suites. */
+    /* "TLS13-<ENC>-<HASH>", "[<KX>-][<AU>-]<ENC>[-<MODE>]-<HASH>[-OLD]" */
     if (name.isEmpty())
         return {};
 
@@ -354,7 +319,7 @@ QSslCipher QTlsBackendWolfSSL::ciphersuiteFromName(QLatin1StringView name)
     QString authentication;
 
     if (tls13) {
-        /* As reported by OpenSSL: TLS 1.3 suites do not determine these. */
+        /* as OpenSSL reports */
         keyExchange = u"any"_s;
         authentication = u"any"_s;
         index = 1;
@@ -386,7 +351,6 @@ QSslCipher QTlsBackendWolfSSL::ciphersuiteFromName(QLatin1StringView name)
             authentication = u"RSA"_s;
     }
 
-    /* The bulk cipher and its key size. */
     const QLatin1StringView encryption
             = index < parts.size() ? parts.at(index) : QLatin1StringView();
     const QLatin1StringView mode = index + 1 < parts.size()
@@ -476,15 +440,12 @@ QTlsPrivate::X509Pkcs12ReaderPtr QTlsBackendWolfSSL::X509Pkcs12Reader() const
 
 namespace {
 
-/* Elliptic curves. QSslEllipticCurve ids are opaque; this backend uses the
- * code points of the IANA "TLS Supported Groups" registry, which wolfSSL
- * takes directly (wolfSSL_CTX_set_groups()), and lists only curves that have
- * one. Names are the OpenSSL short names Qt applications already use, plus
- * the NIST names as aliases. */
+/* Ids are IANA TLS group code points. Names are OpenSSL's short names,
+ * NIST names as aliases. */
 struct CurveInfo
 {
     int group;
-    int eccCurveId; /* wolfCrypt's ecc_curve_id; -1 for X25519/X448 */
+    int eccCurveId; /* -1 for X25519/X448 */
     const char *name;
     const char *nistName;
 };
@@ -578,7 +539,6 @@ int QTlsBackendWolfSSL::curveIdFromShortName(const QString &name) const
 
 int QTlsBackendWolfSSL::curveIdFromLongName(const QString &name) const
 {
-    /* As with OpenSSL, long and short names are the same for these curves. */
     return curveIdFromShortName(name);
 }
 
@@ -595,14 +555,12 @@ QString QTlsBackendWolfSSL::longNameForId(int id) const
 
 bool QTlsBackendWolfSSL::isTlsNamedCurve(int id) const
 {
-    /* Only curves with a TLS code point are listed. */
     return findCurve(id) != nullptr;
 }
 
 namespace {
 
-/* Remainder of the big-endian unsigned integer 'number' divided by 'divisor'.
- */
+/* 'number' is big-endian */
 unsigned remainder(QByteArrayView number, unsigned divisor)
 {
     unsigned result = 0;
@@ -633,8 +591,6 @@ int numberOfBits(QByteArrayView number)
 #ifndef NO_DH
 bool isPrime(QByteArrayView number, QByteArrayView generator)
 {
-    /* wolfCrypt's untrusted-parameter check is a Miller-Rabin test of the
-     * modulus with random bases (RFC 7919 groups are recognised directly). */
     DhKey key;
     if (wc_InitDhKey(&key) != 0)
         return false;
@@ -653,8 +609,7 @@ bool isPrime(QByteArrayView number, QByteArrayView generator)
 int QTlsBackendWolfSSL::dhParametersFromDer(const QByteArray &der,
                                             QByteArray *data) const
 {
-    /* The same checks as the OpenSSL backend's (DH_check()): p must be a safe
-     * prime of at least 1024 bits and g a suitable generator. */
+    /* same checks as OpenSSL's DH_check() */
     using DHParams = QSslDiffieHellmanParameters;
     Q_ASSERT(data);
 
@@ -662,7 +617,7 @@ int QTlsBackendWolfSSL::dhParametersFromDer(const QByteArray &der,
         return DHParams::InvalidInputDataError;
 
 #ifndef NO_DH
-    /* Large enough for 16384-bit parameters. */
+    /* up to 16384 bits */
     QByteArray p(2048 + 1, Qt::Uninitialized);
     QByteArray g(2048 + 1, Qt::Uninitialized);
     auto pSize = word32(p.size());
@@ -681,14 +636,12 @@ int QTlsBackendWolfSSL::dhParametersFromDer(const QByteArray &der,
     if (numberOfBits(prime) < 1024 || !(prime.back() & 1))
         return DHParams::UnsafeParametersError;
 
-    /* g > 1, and shorter than p (so that g < p - 1) */
     if (numberOfBits(generator) < 2
         || numberOfBits(generator) >= numberOfBits(prime)) {
         return DHParams::UnsafeParametersError;
     }
 
-    /* As in the OpenSSL backend, accept the IETF groups (p mod 24 == 23)
-     * as well as OpenSSL's own (p mod 24 == 11) for g == 2. */
+    /* g == 2: p mod 24 is 23 (IETF) or 11 (OpenSSL) */
     if (numberOfBits(generator) <= 8) {
         const unsigned g = static_cast<unsigned char>(generator.back());
         if (g == 2) {
@@ -702,8 +655,7 @@ int QTlsBackendWolfSSL::dhParametersFromDer(const QByteArray &der,
         }
     }
 
-    /* p and q = (p - 1) / 2 must both be prime. p is odd, so q is p shifted
-     * right by one bit. */
+    /* q = (p - 1) / 2 must be prime too */
     QByteArray q(prime.size(), Qt::Uninitialized);
     unsigned carry = 0;
     for (qsizetype i = 0; i < prime.size(); ++i) {

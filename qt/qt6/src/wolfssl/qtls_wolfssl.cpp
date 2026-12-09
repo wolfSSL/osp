@@ -38,7 +38,6 @@
 #include <algorithm>
 #include <cstring>
 
-/* wolfssl/options.h must come first, see qtlsbackend_wolfssl.cpp. */
 #include <wolfssl/options.h>
 #include <wolfssl/ssl.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
@@ -53,7 +52,7 @@ namespace {
 
 using ScopedBool = QScopedValueRollback<bool>;
 
-/* Largest TLS record payload; wolfSSL_read() never returns more at once. */
+/* largest TLS record payload */
 constexpr int readChunkSize = 16384;
 
 bool isWantReadOrWrite(int error)
@@ -68,8 +67,7 @@ TlsCryptographWolfSSL::TlsCryptographWolfSSL() = default;
 
 TlsCryptographWolfSSL::~TlsCryptographWolfSSL()
 {
-    /* The I/O and verify callbacks point to this object; free the WOLFSSL
-     * object first. */
+    /* the callbacks point to this object */
     destroySsl();
 }
 
@@ -80,16 +78,13 @@ void TlsCryptographWolfSSL::init(QSslSocket *qObj, QSslSocketPrivate *dObj)
     q = qObj;
     d = dObj;
 
-    /* QSslSocket calls init() again when a socket is reused. Do not drop a
-     * context set with checkSettingSslContext(): QHttpNetworkConnection sets
-     * it before connecting. */
+    /* keep a context from checkSettingSslContext() */
     reset();
 }
 
 void TlsCryptographWolfSSL::freeSsl()
 {
     if (inNativeHandshake) {
-        /* Called from a slot while wolfSSL is still using the object. */
         sslFreeDeferred = ssl != nullptr;
         return;
     }
@@ -135,7 +130,7 @@ void TlsCryptographWolfSSL::destroySsl()
 {
     freeSsl();
     if (inNativeHandshake) {
-        /* The PSK callbacks read the context; drop it afterwards too. */
+        /* the PSK callbacks still use the context */
         contextResetDeferred = true;
         return;
     }
@@ -194,10 +189,7 @@ bool TlsCryptographWolfSSL::initSsl()
     const auto mode = d->tlsMode();
     const auto configuration = q->sslConfiguration();
 
-    /* If no external context was set (e.g. by QHttpNetworkConnection), create
-     * a new one. A context this socket created for an earlier connection may
-     * be left over (disconnected() keeps it while data is drained): build it
-     * again from the current configuration. */
+    /* rebuild a context left over from an earlier connection */
     if (sslContextPointer
         && (!sslContextIsShared || sslContextPointer->mode() != mode)) {
         sslContextPointer.reset();
@@ -224,8 +216,7 @@ bool TlsCryptographWolfSSL::initSsl()
         return false;
     }
 
-    /* Per-connection context for the I/O bridge and the verify callback.
-     * The other callbacks find this object through wolfSSL_GetIOReadCtx(). */
+    /* other callbacks find it through wolfSSL_GetIOReadCtx() */
     WolfSSLCallbacks *callbacks = this;
     wolfSSL_SetIOReadCtx(ssl, callbacks);
     wolfSSL_SetIOWriteCtx(ssl, callbacks);
@@ -234,9 +225,7 @@ bool TlsCryptographWolfSSL::initSsl()
     const bool tls12Possible = configuration.protocol() != QSsl::TlsV1_3
             && configuration.protocol() != QSsl::TlsV1_3OrLater;
     if (tls12Possible) {
-        /* TLS 1.2 renegotiation is refused:
-         * announce RFC 5746 support, answer a renegotiation request with a
-         * no_renegotiation alert and drop the connection in transmit(). */
+        /* send RFC 5746, but refuse renegotiation */
 #ifdef HAVE_SECURE_RENEGOTIATION
         if (mode == QSslSocket::SslClientMode)
             wolfSSL_UseSecureRenegotiation(ssl);
@@ -245,8 +234,7 @@ bool TlsCryptographWolfSSL::initSsl()
     }
 
     if (mode == QSslSocket::SslClientMode) {
-        /* Server Name Indication. RFC 6066 requires the host name in ACE
-         * form, without a trailing dot, and no IP addresses. */
+        /* RFC 6066: ACE host name, no trailing dot, no IP address */
         const auto verificationPeerName = d->verificationName();
         QString tlsHostName = verificationPeerName.isEmpty()
                 ? q->peerName()
@@ -268,12 +256,8 @@ bool TlsCryptographWolfSSL::initSsl()
     }
 
 #ifdef HAVE_ALPN
-    /* ALPN. wolfSSL takes a comma-separated list.
-     * wolfSSL: there is no ALPN select callback without OPENSSL_ALL/
-     * WOLFSSL_NGINX/..., so a server passes its own list here and wolfSSL
-     * picks the first of the client's protocols that is in it
-     * (ALPN_find_match). If nothing matches, the handshake continues
-     * without ALPN. */
+    /* wolfSSL: no ALPN select callback without OPENSSL_ALL; a server
+     * passes its list and wolfSSL picks the match (ALPN_find_match). */
     QByteArray alpnList;
     const auto protocols = configuration.allowedNextProtocols();
     for (const QByteArray &protocol : protocols) {
@@ -300,16 +284,12 @@ bool TlsCryptographWolfSSL::initSsl()
 
 bool TlsCryptographWolfSSL::readThrottled() const
 {
-    /* Stop pulling records from the socket once the decrypted buffer is
-     * full, but never during a handshake and never while draining a closed
-     * connection. */
     const qint64 max = d->maxReadBufferSize();
     if (handshakeState != HandshakeState::Done || drainingOnDisconnect
         || max <= 0) {
         return false;
     }
-    /* Inside readDecrypted() the buffer already holds the space reserved for
-     * the wolfSSL_read() in progress; count only what is really there. */
+    /* readDecrypted() has reserved space in the buffer */
     const qint64 buffered = bufferedBeforeRead >= 0 ? bufferedBeforeRead
                                                     : d->tlsBuffer().size();
     return buffered >= max;
@@ -317,7 +297,6 @@ bool TlsCryptographWolfSSL::readThrottled() const
 
 int TlsCryptographWolfSSL::ioRecv(char *buf, int size)
 {
-    /* Runs inside a wolfSSL call: no signals, no closing. */
     QTcpSocket *plainSocket = d->plainTcpSocket();
     Q_ASSERT(plainSocket);
 
@@ -331,7 +310,7 @@ int TlsCryptographWolfSSL::ioRecv(char *buf, int size)
         ioClosed = true;
         return WOLFSSL_CBIO_ERR_CONN_CLOSE;
     }
-    /* Never return 0: wolfSSL would keep calling us (GetInputData()). */
+    /* 0 would make wolfSSL call again */
     return WOLFSSL_CBIO_ERR_WANT_READ;
 }
 
@@ -345,10 +324,9 @@ int TlsCryptographWolfSSL::ioSend(const char *buf, int size)
         ioClosed = true;
         return WOLFSSL_CBIO_ERR_CONN_CLOSE;
     }
-    /* QTcpSocket buffers everything we give it, so there is no WANT_WRITE. */
+    /* QTcpSocket buffers everything, no WANT_WRITE */
     const qint64 n = plainSocket->write(buf, size);
     if (n < 0) {
-        /* Reported by transmit() once wolfSSL has returned. */
         pendingSocketError = true;
         return WOLFSSL_CBIO_ERR_GENERAL;
     }
@@ -358,9 +336,7 @@ int TlsCryptographWolfSSL::ioSend(const char *buf, int size)
 int TlsCryptographWolfSSL::verifyCertificate(int preverify,
                                              WOLFSSL_X509_STORE_CTX *store)
 {
-    /* Runs inside wolfSSL_connect()/wolfSSL_accept(). With
-     * WOLFSSL_ALWAYS_VERIFY_CB this is called for the peer's certificate
-     * even when it verified, and for every certificate that failed. */
+    /* WOLFSSL_ALWAYS_VERIFY_CB: also called on success */
     if (preverify && store->error == 0)
         return 1;
 
@@ -375,11 +351,8 @@ int TlsCryptographWolfSSL::verifyCertificate(int preverify,
 
     switch (verifyMode) {
     case VerifyMode::Collect:
-        /* Qt decides after the handshake (verifyPeer()). */
-        return 1;
+        return 1; /* checked in verifyPeer() */
     case VerifyMode::Interrupt:
-        /* Reserved for handshakeMustInterruptOnError(), which QtNetwork only
-         * supports with OpenSSL for now. */
         return 0;
     }
     Q_UNREACHABLE_RETURN(1);
@@ -387,10 +360,7 @@ int TlsCryptographWolfSSL::verifyCertificate(int preverify,
 
 int TlsCryptographWolfSSL::handleNewSession(WOLFSSL_SESSION *session)
 {
-    /* Called by wolfSSL when the client gets a new session: at the end of a
-     * TLS 1.2 handshake and for every TLS 1.3 NewSessionTicket. As in the
-     * OpenSSL backend, only TLS 1.3 tickets are handled here; a TLS 1.2
-     * session is cached when the handshake completes (finishHandshake()). */
+    /* TLS 1.3 tickets only; TLS 1.2 is cached in finishHandshake() */
     if (!q || !d || !session || !ssl)
         return 0;
     if (wolfSSL_GetVersion(ssl) != WOLFSSL_TLSV1_3)
@@ -421,8 +391,7 @@ int TlsCryptographWolfSSL::handleNewSession(WOLFSSL_SESSION *session)
                 d, int(wolfSSL_SESSION_get_ticket_lifetime_hint(session)));
     }
 
-    /* We are inside wolfSSL_read(): emit newSessionTicketReceived() once it
-     * has returned, so that a slot can safely call write() or close(). */
+    /* emitted after wolfSSL_read() returns */
     pendingNewSessionTicket = true;
     return 0;
 }
@@ -435,15 +404,12 @@ unsigned TlsCryptographWolfSSL::pskClientTlsCallback(const char *hint,
 {
     Q_ASSERT(q);
 
-    /* Like the OpenSSL backend, the application is asked synchronously, from
-     * inside the handshake. */
     QSslPreSharedKeyAuthenticator authenticator;
     const int hintLength = hint ? int(std::strlen(hint)) : 0;
     QTlsBackend::setupClientPskAuth(&authenticator, hint, hintLength,
                                     maxIdentityLen, maxPskLen);
     emit q->preSharedKeyAuthenticationRequired(&authenticator);
 
-    /* No PSK set? Return 0 to make the handshake fail. */
     if (authenticator.preSharedKey().isEmpty())
         return 0;
 
@@ -487,10 +453,8 @@ unsigned TlsCryptographWolfSSL::pskClientTls13Callback(const char *cipherName,
 {
     Q_ASSERT(q);
 
-    /* Called while the TLS 1.3 ClientHello is built, once for each TLS 1.3
-     * suite, and again when the binder is computed. Returning 0 offers no
-     * PSK for that suite; the handshake goes on with certificates. Without
-     * the opt-in the application is not asked, as in the OpenSSL backend. */
+    /* Called per TLS 1.3 suite and for the binder. 0 means no PSK.
+     * Opt-in only, as in the OpenSSL backend. */
     if (!tls13ExternalPskRequested() || !sslContextPointer || !cipherName)
         return 0;
     const char *pskCipher = sslContextPointer->tls13PskCipher();
@@ -511,7 +475,6 @@ unsigned TlsCryptographWolfSSL::pskClientTls13Callback(const char *cipherName,
         }
     }
 
-    /* No PSK set? Return 0: the server authenticates with a certificate. */
     if (tls13Psk.key.isEmpty())
         return 0;
 
@@ -529,8 +492,7 @@ unsigned TlsCryptographWolfSSL::pskServerTls13Callback(const char *identity,
 {
     Q_ASSERT(q);
 
-    /* Called for each identity the client offers, once for each suite the
-     * two sides share. Ask the application once per identity. */
+    /* called per identity and suite; ask once per identity */
     const char *pskCipher
             = sslContextPointer ? sslContextPointer->tls13PskCipher() : nullptr;
     if (!pskCipher || !identity)
@@ -568,8 +530,6 @@ void TlsCryptographWolfSSL::transmit()
     if (!ssl || inNativeHandshake)
         return;
 
-    /* Paused on sslErrors(): wait for QSslSocket::resume() / ignoreSslErrors().
-     */
     if (handshakeState == HandshakeState::Verifying)
         return;
 
@@ -582,7 +542,7 @@ void TlsCryptographWolfSSL::transmit()
             if (d->isPaused())
                 return;
             if (!doHandshake())
-                return; /* waiting for data, paused, or failed */
+                return;
             progressed = true;
         }
 
@@ -613,8 +573,7 @@ bool TlsCryptographWolfSSL::doHandshake()
         result = client ? wolfSSL_connect(ssl) : wolfSSL_accept(ssl);
     }
 
-    /* A slot connected to preSharedKeyAuthenticationRequired() may have
-     * aborted the connection. */
+    /* a PSK slot may have aborted */
     if (finishDeferredFree() || !ssl
         || q->state() != QAbstractSocket::ConnectedState) {
         return false;
@@ -623,7 +582,7 @@ bool TlsCryptographWolfSSL::doHandshake()
     if (result != WOLFSSL_SUCCESS) {
         const int error = wolfSSL_get_error(ssl, result);
         if (isWantReadOrWrite(error))
-            return false; /* the handshake is not complete yet */
+            return false;
 
         if (pendingSocketError) {
             const ScopedBool bg(inSetAndEmitError, true);
@@ -633,8 +592,7 @@ bool TlsCryptographWolfSSL::doHandshake()
             return false;
         }
         if (ioClosed) {
-            /* The TCP connection went away without a TLS alert. QSslSocket
-             * reports that from the plain socket (RemoteHostClosedError). */
+            /* reported by QSslSocket from the plain socket */
             return false;
         }
 
@@ -646,8 +604,7 @@ bool TlsCryptographWolfSSL::doHandshake()
                     QSslSocket::tr("Error during SSL handshake: %1")
                             .arg(QTlsBackendWolfSSL::errorString(error)));
         }
-        /* wolfSSL has queued a fatal alert in the plain socket; try to get it
-         * out before dropping the connection, as the OpenSSL backend does. */
+        /* send the queued alert first */
         plainSocket->flush();
         q->abort();
         return false;
@@ -658,8 +615,7 @@ bool TlsCryptographWolfSSL::doHandshake()
 
 void TlsCryptographWolfSSL::storePeerCertificates()
 {
-    /* Needs SESSION_CERTS (--enable-sessioncerts). For both clients and
-     * servers the chain starts with the peer's own certificate. */
+    /* needs --enable-sessioncerts */
     QList<QSslCertificate> chain;
     if (WOLFSSL_X509_CHAIN *peerChain = wolfSSL_get_peer_chain(ssl)) {
         const int count = wolfSSL_get_chain_count(peerChain);
@@ -683,8 +639,6 @@ void TlsCryptographWolfSSL::storePeerCertificates()
 
 bool TlsCryptographWolfSSL::verifyPeer()
 {
-    /* The handshake has completed; judge the peer now. Structured like the
-     * OpenSSL backend's startHandshake() after SSL_connect() succeeded. */
     handshakeState = HandshakeState::Verifying;
 
     const auto mode = d->tlsMode();
@@ -701,7 +655,6 @@ bool TlsCryptographWolfSSL::verifyPeer()
         return q->state() == QAbstractSocket::ConnectedState;
     };
 
-    /* Errors collected by the verify callback during the handshake. */
     QList<QSslError> chainErrors;
     for (const CertificateError &error : std::as_const(certificateErrors)) {
         const QSslCertificate cert = peerCertificateChain.value(error.depth);
@@ -718,7 +671,6 @@ bool TlsCryptographWolfSSL::verifyPeer()
             return false;
     }
 
-    /* Check the whole chain for blacklisting (including the root). */
     for (const QSslCertificate &cert : peerCertificateChain) {
         if (QSslCertificatePrivate::isBlacklisted(cert)
             && !addError(QSslError(QSslError::CertificateBlacklisted, cert))) {
@@ -732,7 +684,6 @@ bool TlsCryptographWolfSSL::verifyPeer()
                 && mode == QSslSocket::SslClientMode);
 
     if (!peerCertificate.isNull()) {
-        /* Only a client checks the host name. */
         if (mode == QSslSocket::SslClientMode) {
             const auto verificationPeerName = d->verificationName();
             const QString peerName = verificationPeerName.isEmpty()
@@ -745,8 +696,7 @@ bool TlsCryptographWolfSSL::verifyPeer()
             }
         }
     } else if (doVerifyPeer) {
-        /* A PSK handshake or a resumed session can complete without a
-         * certificate; report it if the socket expected one. */
+        /* PSK or resumption: no certificate */
         if (!wolfSSL_session_reused(ssl)
             && !addError(QSslError(QSslError::NoPeerCertificate))) {
             return false;
@@ -757,7 +707,6 @@ bool TlsCryptographWolfSSL::verifyPeer()
         sslErrors = errors;
         if (!checkSslErrors())
             return false;
-        /* A slot connected to sslErrors() may have closed the socket. */
         if (q->state() != QAbstractSocket::ConnectedState)
             return false;
     } else {
@@ -770,9 +719,6 @@ bool TlsCryptographWolfSSL::verifyPeer()
 
 bool TlsCryptographWolfSSL::checkSslErrors()
 {
-    /* Returns true when the handshake may go on. The application sees the
-     * errors first; they stop the connection only when the peer is being
-     * verified and the application has not ignored them. */
     if (sslErrors.isEmpty())
         return true;
 
@@ -791,8 +737,6 @@ bool TlsCryptographWolfSSL::checkSslErrors()
     }
 
     if (q->pauseMode() & QAbstractSocket::PauseOnSslErrors) {
-        /* Wait for ignoreSslErrors() and resume(), which ends up in
-         * continueHandshake(). */
         QSslSocketPrivate::pauseSocketNotifiers(q);
         d->setPaused(true);
         return false;
@@ -801,18 +745,13 @@ bool TlsCryptographWolfSSL::checkSslErrors()
     fatalErrorDetected = true;
     setErrorAndEmit(d, QAbstractSocket::SslHandshakeFailedError,
                     sslErrors.constFirst().errorString());
-    /* wolfSSL has already finished the handshake when we verify, so our
-     * last flight (with Finished) still waits in the plain socket. Abort
-     * instead of closing, so that the peer never sees a completed
-     * handshake. */
+    /* abort, so our Finished is never sent */
     d->plainTcpSocket()->abort();
     return false;
 }
 
 void TlsCryptographWolfSSL::continueHandshake()
 {
-    /* Called by verifyPeer() and by QSslSocket when the application resumes
-     * a socket paused on sslErrors() (after ignoring them). */
     Q_ASSERT(q);
     Q_ASSERT(d);
 
@@ -839,7 +778,6 @@ void TlsCryptographWolfSSL::finishHandshake()
     auto *plainSocket = d->plainTcpSocket();
     Q_ASSERT(plainSocket);
 
-    /* If we have a max read buffer size, reset the plain socket's to match. */
     if (const auto maxSize = d->maxReadBufferSize())
         plainSocket->setReadBufferSize(maxSize);
 
@@ -849,9 +787,7 @@ void TlsCryptographWolfSSL::finishHandshake()
     const auto configuration = q->sslConfiguration();
     const auto mode = d->tlsMode();
 
-    /* Cache this session in the QSslContext for resumption. For TLS 1.3 the
-     * usable session arrives later, with the NewSessionTicket
-     * (handleNewSession()). */
+    /* TLS 1.3 sessions come with the ticket (handleNewSession()) */
     if (mode == QSslSocket::SslClientMode && sslContextPointer
         && !configuration.testSslOption(QSsl::SslOptionDisableSessionSharing)) {
         if (sslContextPointer->cacheSession(ssl)
@@ -877,8 +813,7 @@ void TlsCryptographWolfSSL::finishHandshake()
             QTlsBackend::setNegotiatedProtocol(
                     d, QByteArray(protocol, protocolSize));
         } else {
-            /* wolfSSL does not tell a server whether the client sent no ALPN
-             * extension or no protocol matched; both end up here. */
+            /* wolfSSL: no ALPN and no match look the same */
             QTlsBackend::setAlpnStatus(
                     d, QSslConfiguration::NextProtocolNegotiationNone);
             QTlsBackend::setNegotiatedProtocol(d, {});
@@ -906,8 +841,6 @@ bool TlsCryptographWolfSSL::writeEncrypted()
         if (written <= 0) {
             const int error = wolfSSL_get_error(ssl, written);
             if (isWantReadOrWrite(error)) {
-                /* WANT_READ: e.g. waiting for the peer during a TLS 1.3 key
-                 * update; the read below picks it up. */
                 break;
             }
             handleWolfSSLError(error, QAbstractSocket::SslInternalError,
@@ -922,7 +855,6 @@ bool TlsCryptographWolfSSL::writeEncrypted()
         return false;
 
     if (totalBytesWritten > 0) {
-        /* Don't emit bytesWritten() recursively. */
         bool &emittedBytesWritten = d->tlsEmittedBytesWritten();
         if (!emittedBytesWritten) {
             emittedBytesWritten = true;
@@ -936,19 +868,15 @@ bool TlsCryptographWolfSSL::writeEncrypted()
 
 bool TlsCryptographWolfSSL::readDecrypted(bool *gotData)
 {
-    /* Read until wolfSSL wants more data: records already pulled into
-     * wolfSSL's input buffer are not visible through wolfSSL_pending(), so
-     * stopping early could stall the socket. */
+    /* Read until WANT_READ: wolfSSL_pending() does not count records
+     * already in wolfSSL's input buffer. */
     if (closeNotifyReceived)
-        return false; /* reported once already */
+        return false;
 
     auto &buffer = d->tlsBuffer();
     while (ssl) {
-        if (q->readChannelCount() == 0) {
-            /* The read buffer is deallocated, don't try resize or write to it.
-             */
+        if (q->readChannelCount() == 0)
             break;
-        }
 
         bufferedBeforeRead = buffer.size();
         const int readBytes = wolfSSL_read(ssl, buffer.reserve(readChunkSize),
@@ -982,7 +910,6 @@ bool TlsCryptographWolfSSL::readDecrypted(bool *gotData)
             break;
 
         if (error == WOLFSSL_ERROR_ZERO_RETURN) {
-            /* The peer sent close_notify; do not send ours. */
             shutdown = true;
             closeNotifyReceived = true;
             const ScopedBool bg(inSetAndEmitError, true);
@@ -993,8 +920,7 @@ bool TlsCryptographWolfSSL::readDecrypted(bool *gotData)
         }
 
         if (ioClosed && !pendingSocketError) {
-            /* The TCP connection closed without close_notify. QSslSocket
-             * reports it from the plain socket, as with the OpenSSL backend. */
+            /* closed without close_notify */
             shutdown = true;
             return false;
         }
@@ -1011,7 +937,6 @@ void TlsCryptographWolfSSL::handleWolfSSLError(
         int error, QAbstractSocket::SocketError socketError,
         const QString &context)
 {
-    /* An error after the handshake: the connection cannot be used any more. */
     fatalErrorDetected = true;
     const ScopedBool bg(inSetAndEmitError, true);
     if (pendingSocketError) {
@@ -1025,9 +950,7 @@ void TlsCryptographWolfSSL::handleWolfSSLError(
 
 bool TlsCryptographWolfSSL::checkRefusedRenegotiation()
 {
-    /* wolfSSL answers a TLS 1.2 renegotiation request with a warning
-     * no_renegotiation alert and carries on; we drop the connection
-     * instead. */
+    /* wolfSSL only warns with no_renegotiation; drop the connection */
     if (!ssl)
         return false;
     WOLFSSL_ALERT_HISTORY history = {};
@@ -1052,8 +975,6 @@ bool TlsCryptographWolfSSL::checkRefusedRenegotiation()
 
 bool TlsCryptographWolfSSL::hasUndecryptedData() const
 {
-    /* Counts only decrypted bytes wolfSSL holds; see readDecrypted() for
-     * why records still in its input buffer do not matter. */
     return ssl && wolfSSL_pending(ssl) > 0;
 }
 
@@ -1067,8 +988,7 @@ void TlsCryptographWolfSSL::disconnectFromHost()
         && handshakeState == HandshakeState::Done
         && plainSocket->state() != QAbstractSocket::UnconnectedState) {
         shutdown = true;
-        /* Sends close_notify through ioSend(); like the other backends we do
-         * not wait for the peer's close_notify. */
+        /* does not wait for the peer's close_notify */
         wolfSSL_shutdown(ssl);
     }
     plainSocket->disconnectFromHost();
@@ -1083,14 +1003,12 @@ void TlsCryptographWolfSSL::disconnected()
     shutdown = true;
     if (ssl && !inNativeHandshake
         && (plainSocket->bytesAvailable() > 0 || hasUndecryptedData())) {
-        /* Read as much as possible, this is likely our last chance. The
-         * readBufferSize limit does not apply. */
+        /* last chance to read, ignore readBufferSize */
         const ScopedBool draining(drainingOnDisconnect, true);
         const qint64 tmpReadBufferMaxSize = d->maxReadBufferSize();
         d->setMaxReadBufferSize(0);
         transmit();
         d->setMaxReadBufferSize(tmpReadBufferMaxSize);
-        /* Keep the WOLFSSL object until the socket is reused or destroyed. */
     } else {
         destroySsl();
     }

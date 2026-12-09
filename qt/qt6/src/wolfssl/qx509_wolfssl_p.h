@@ -52,8 +52,7 @@ class QSslKey;
 
 namespace QTlsPrivate {
 
-/* Certificates are parsed by Qt's generic ASN.1 code. wolfSSL provides chain
- * verification (QSslCertificate::verify()) and PKCS#12 import. */
+/* Generic parsing; wolfSSL adds chain verification and PKCS#12. */
 class X509CertificateWolfSSL final : public X509CertificateGeneric
 {
 public:
@@ -70,13 +69,9 @@ public:
                              QList<QSslCertificate> *caCertificates,
                              const QByteArray &passPhrase);
 
-    /* Translates an error wolfSSL reports for the certificate at 'depth' of
-     * 'chain' (0 is the end-entity certificate). */
     static QSslError::SslError sslErrorFromWolfSSL(
             int code, int depth, const QList<QSslCertificate> &chain);
-    /* wolfSSL reports one error per certificate and prefers other errors to
-     * an invalid validity period. Adds the missing CertificateExpired and
-     * CertificateNotYetValid errors for the certificates in 'errors'. */
+    /* wolfSSL gives one error per cert; add the date errors it hides */
     static void addValidityErrors(QList<QSslError> *errors);
 };
 

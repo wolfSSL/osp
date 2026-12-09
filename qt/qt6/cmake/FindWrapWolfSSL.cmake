@@ -7,9 +7,7 @@
 #
 # Try to locate the wolfSSL library.
 #
-# wolfSSL installs a CMake package (wolfssl::wolfssl) both from its own CMake
-# build and, since 5.x, from its autotools build. Fall back to pkg-config for
-# installations that only ship wolfssl.pc.
+# Uses wolfSSL's CMake package, else pkg-config.
 #
 # If found, this will define the following variables:
 #

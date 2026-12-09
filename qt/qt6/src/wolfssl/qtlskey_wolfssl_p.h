@@ -44,10 +44,8 @@ QT_BEGIN_NAMESPACE
 
 namespace QTlsPrivate {
 
-/* Keys are parsed by Qt's generic ASN.1 code. The backend supplies the
- * symmetric ciphers used for encrypted PEM keys, and decrypts encrypted
- * PKCS#8 keys with wolfCrypt, which also knows the PBES2/AES and PKCS#12
- * schemes that the generic code does not. */
+/* Generic key parsing; wolfCrypt adds the PEM ciphers and encrypted
+ * PKCS#8 (PBES2, PKCS#12 PBE). */
 class TlsKeyWolfSSL final : public TlsKeyGeneric
 {
 public:

@@ -50,8 +50,6 @@ int main(int argc, char **argv)
     qInfo() << "implementedClasses:"
             << QSslSocket::implementedClasses(QStringLiteral("wolfssl"));
 
-    /* System CA certificates (Unix files, macOS keychains, Windows ROOT store).
-     */
     const auto systemCas = QSslConfiguration::systemCaCertificates();
     qInfo() << "systemCaCertificates:" << systemCas.size();
     if (systemCas.isEmpty())
@@ -60,8 +58,6 @@ int main(int argc, char **argv)
              != systemCas.size())
         qWarning("WARN: default CA certificates differ from the system ones");
 
-    /* Certificate parsing goes through the backend's (shared generic) X.509
-     * code. */
     const QByteArray pem = argc > 1 ? QByteArray(argv[1]) : QByteArray();
     if (!pem.isEmpty()) {
         const auto certs
