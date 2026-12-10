@@ -217,6 +217,7 @@ There is no environment variable to choose the backend.
 |------|----------|
 | `CMakeLists.txt` | Standalone CMake project (`find_package(Qt6)`, `qt_add_plugin`) |
 | `tests/backendcheck/` | A quick check that Qt loads the plugin ("Tests") |
+| `tests/testserver/` | Qt's network test server without Docker, for `tst_qsslsocket` ("Tests") |
 | `cmake/FindWrapWolfSSL.cmake` | Finds wolfSSL (CMake package, else pkg-config) |
 | `src/wolfssl/` | The plugin sources |
 | `qt-patches/` | `0001`: the Qt change that lets Qt enable `ssl` and `dtls` without OpenSSL (step 3). `0002`: Qt's SSL/DTLS auto-tests adjusted for the wolfSSL backend ("Tests") |
@@ -268,63 +269,39 @@ optional argument is a PEM certificate file that the backend parses.
 ### Network test server for `tst_qsslsocket`
 
 `tst_qsslsocket` and the two `tst_qsslsocket_onDemandCertificates` tests
-connect to Qt's network test server: Docker containers (apache2, squid,
-danted, cyrus, echo) that `ctest` starts before these tests and removes
-after them. Without the server these tests print "No network test server
-available" and skip their cases, which `ctest` counts as passed.
+use Qt's network test server. Qt CI runs it in Docker;
+`tests/testserver/setup-local.sh` runs the services these tests need
+directly on the host instead: apache2 (443), squid (3128-3130), dante
+(1080, 1081), echo and daytime (7, 13) and cyrus IMAP (143, 993), with
+their names (`*.test-net.qt.local`) pointing to 127.0.0.1 in `/etc/hosts`.
+`tst_qsslsocket` checks all of them in `initTestCase()` and fails as a
+whole when one is missing. Without the test server these tests skip their
+cases, which `ctest` counts as passed.
 
 Conditions:
 
-* Linux x86_64 with Docker Engine on the same host. The host must reach
-  the containers on Docker's bridge network, so Docker Desktop (macOS,
-  Windows, or WSL with Docker Desktop) does not work.
-* The user who runs `ctest` can run `docker` without `sudo` (member of the
-  `docker` group).
-* The `docker-compose` command is in `PATH`. Qt's CMake looks for this
-  name; the `docker compose` plugin alone is not enough.
-* The host resolves `<service>.test-net.qt.local` to the containers.
-  Qt CI does this with mDNS, which did not work on plain Ubuntu 24.04 or
-  on WSL, so the steps below add the names to `/etc/hosts` (see "Running
-  the `tst_qsslsocket` tests").
-* The images exist before Qt's developer build below is configured. CMake
-  looks for `qt-test-server-*` images once; a configure without them turns
-  the test server off (`QT_SKIP_DOCKER_COMPOSE=ON` in `CMakeCache.txt`).
-  After building the images, run `cmake -DQT_SKIP_DOCKER_COMPOSE=OFF .`
-  in `build-qt-dev` and build the three tests again.
-* The tests run through `ctest`, which adds `tst_qsslsocket-setup` and
-  `tst_qsslsocket-cleanup` to start and remove the containers. Running a
-  test binary directly does not start them.
-* Internet access while the images are built (Ubuntu 16.04 packages).
-
-The images are built from Qt's CI provisioning files in the qt5
-repository. Qt CI's `docker_testserver.sh` builds every image and needs
-files from Qt's internal servers, so build only the seven these tests
-start (apache2, squid, danted, cyrus and echo, and vsftpd and ftp-proxy,
-which danted depends on). Debian/Ubuntu package names:
+* Ubuntu 24.04, Ubuntu 26.04 or Debian 13. Where the distribution has no
+  dante-server or xinetd (Debian 13 has no dante-server),
+  `fallback-servers.py` (Python 3) stands in for them.
+* Run it as root. It installs apache2, squid, cyrus-imapd, dante-server
+  and xinetd, changes their configuration and `/etc/hosts`, and lets
+  apache2 and cyrus accept the test server's 1024-bit RSA key (OpenSSL
+  security level 0). Use a dedicated machine, VM or container.
+* Run it again after a reboot.
 
 ```bash
-sudo apt install docker.io docker-compose
-sudo usermod -aG docker $USER      # then log in again
-sudo service docker start          # WSL without systemd
-
-git clone --depth 1 --branch v6.12.1 https://code.qt.io/qt/qt5.git qt5-6.12.1
-T=$PWD/qt5-6.12.1/coin/provisioning/common/shared/testserver
-curl -L -o $T/apache2/rfc3252.txt https://www.rfc-editor.org/rfc/rfc3252.txt
-cp $T/apache2/rfc3252.txt $T/vsftpd/
-curl -L -o $T/danted/dante-server_1.4.1-1_amd64.deb \
-    http://ppa.launchpad.net/dajhorn/dante/ubuntu/pool/main/d/dante/dante-server_1.4.1-1_amd64.deb
-docker pull ubuntu:16.04
-docker tag ubuntu:16.04 qt_ubuntu_16.04
-for s in apache2 squid danted echo cyrus vsftpd ftp-proxy; do
-    docker build -t qt-test-server-$s:latest $T/$s
-done
-docker images 'qt-test-server-*'   # seven images
+sudo $OSP_QT6/tests/testserver/setup-local.sh $QT_SRC
+TESTSERVER="-- -DQT_DOCKER_COMPOSE=$OSP_QT6/tests/testserver/docker-compose
+    -DQT_DOCKER=$OSP_QT6/tests/testserver/docker-compose
+    -DQT_DOCKER_TEST_SERVER=ON"
 ```
 
-The other images start from `qt_ubuntu_16.04`. Its Dockerfile in qt5 only
-points apt at Qt CI's package mirror, and outside Qt CI its `RUN` line
-fails (`test x"$COIN_RUNS_IN_QT_COMPANY" = xtrue` exits with 1). Tagging
-plain `ubuntu:16.04` as `qt_ubuntu_16.04` gives the same image.
+Qt's CMake builds these tests for the test server only when it finds
+`docker-compose`, `docker` and the test server's Docker images.
+`TESTSERVER` is passed to the developer build's configure below: it points
+CMake at `tests/testserver/docker-compose`, a stand-in that does nothing,
+because the services already run on the host. Leave `TESTSERVER` empty to
+build the tests without the test server.
 
 The test server's certificate is signed with MD5, which wolfSSL refuses;
 the test patch skips the cases that need it.
@@ -346,7 +323,7 @@ cd ..
 mkdir build-qt-dev && cd build-qt-dev
 $QT_SRC/configure -developer-build -opensource -confirm-license \
     -nomake examples -nomake doc-snippets -no-gui \
-    -no-openssl -ssl -dtls
+    -no-openssl -ssl -dtls $TESTSERVER
 TESTS="tst_qsslsocket tst_qsslcertificate tst_qsslkey tst_qsslcipher
     tst_qsslellipticcurve tst_qsslerror tst_qssldiffiehellmanparameters
     tst_qsslserver tst_qasn1element tst_qpassworddigestor
@@ -363,8 +340,8 @@ cmake --build ../build-plugin-dev
 cmake --install ../build-plugin-dev --prefix $PWD   # ./plugins/tls
 
 unset LD_LIBRARY_PATH QT_PLUGIN_PATH
-ctest -R "ssl|dtls|passworddigestor|asn1element" -E "ocsp|tst_qsslsocket" \
-    --output-on-failure -j1         # 12 tests; tst_qsslsocket* below
+ctest -R "ssl|dtls|passworddigestor|asn1element" -E ocsp \
+    --output-on-failure -j1
 ```
 
 The tests must load the Qt libraries and plugins of this developer build.
@@ -387,43 +364,15 @@ touches `tests/`, so the Qt installed in step 3 is not affected. The
 developer build of QtNetwork and these tests takes about 15 minutes on
 4 cores.
 
-Expected: the 12 tests pass, and the three `tst_qsslsocket` tests below
-too. With the network test server, `tst_qsslsocket` reports 633 passed /
-0 failed / 82 skipped (OpenSSL-only cases, MD5-signed certificates and
-8192-bit RSA keys).
+Expected: all 15 tests pass. With the network test server,
+`tst_qsslsocket` reports 633 passed / 0 failed / 82 skipped (OpenSSL-only
+cases, MD5-signed certificates and 8192-bit RSA keys); without it, its
+cases are skipped.
 
 Results on Ubuntu 24.04 (GCC 13) with wolfSSL master, 2026-12-04: the 15
 auto-tests pass (`tst_qsslsocket` skipped without the test server).
-Debian 13 on WSL (GCC 14) with the Docker test server and `/etc/hosts`,
-2026-12-10: `tst_qsslsocket` 633 passed / 0 failed / 82 skipped.
-
-### Running the `tst_qsslsocket` tests
-
-Without the network test server (no Docker), run them like the others;
-their cases are skipped:
-
-```bash
-ctest -R tst_qsslsocket --output-on-failure -j1
-```
-
-With the test server, run them in `build-qt-dev` after the build above.
-`ctest` recreates the containers in each setup step, and their addresses
-can change, so start them once, add their addresses to `/etc/hosts`, run
-the tests without the setup and cleanup steps, then remove the
-containers:
-
-```bash
-ctest -R '^tst_qsslsocket-setup$'
-sudo sed -i '/\.test-net\.qt\.local$/d' /etc/hosts
-for c in $(docker ps --format '{{.Names}}' | grep qt-test-server-); do
-    ip=$(docker inspect -f \
-        '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' $c)
-    echo "$ip ${c#qt-test-server-}.test-net.qt.local"
-done | sudo tee -a /etc/hosts
-ctest -R tst_qsslsocket -E 'setup|cleanup' -FS '.*' -FC '.*' \
-    --output-on-failure -j1
-ctest -R '^tst_qsslsocket-cleanup$'
-```
+With `setup-local.sh` on Ubuntu 24.04 and on Debian 13 (WSL, GCC 14):
+`tst_qsslsocket` 633 passed / 0 failed / 82 skipped.
 
 ## Support
 

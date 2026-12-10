@@ -1,0 +1,11 @@
+#!/bin/sh
+# Copyright (C) 2026 wolfSSL Inc.
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Stand-in for docker-compose so that qt_internal_setup_docker_test_fixture()
+# builds the network tests with QT_TEST_SERVER_NAME. The services themselves
+# run on this host (setup-local.sh), so "up" and "down" do nothing.
+case "$1" in
+--version) echo "docker-compose version 1.29.2 (local stand-in)" ;;
+esac
+exit 0
