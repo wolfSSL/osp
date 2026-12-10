@@ -46,7 +46,8 @@ cd wolfssl
     --enable-des3 --enable-rc2 \
     --enable-dtls --enable-dtls-mtu --enable-dtls13 \
     --prefix=$WOLFSSL_PREFIX \
-    CFLAGS="-DWOLFSSL_ALWAYS_VERIFY_CB -DHAVE_EXT_CACHE -DWOLFSSL_ASN_ALLOW_0_SERIAL"
+    CFLAGS="-DWOLFSSL_ALWAYS_VERIFY_CB -DHAVE_EXT_CACHE \
+        -DWOLFSSL_ASN_ALLOW_0_SERIAL -DWOLFSSL_CA_NO_SELF_SIG_VERIFY"
 make -j$(nproc) && make check
 make install
 cd ..
@@ -69,6 +70,7 @@ wolfSSL older than 5.9.2 and checks for the required options below.
 | `-DWOLFSSL_ALWAYS_VERIFY_CB` | **required**: the verify callback runs for every certificate, so Qt can collect all `QSslError`s |
 | `-DHAVE_EXT_CACHE` | **required**: session serialization (`QSslConfiguration::sessionTicket()`) and the ticket lifetime hint |
 | `-DWOLFSSL_ASN_ALLOW_0_SERIAL` | accepts certificates with serial number 0, as OpenSSL does. Qt's test data uses them |
+| `-DWOLFSSL_CA_NO_SELF_SIG_VERIFY` | recommended: a trusted root without an Authority Key Identifier is taken as self-signed, as OpenSSL does, without checking its signature. The plugin loads the system CAs for every connection; without this, each load takes about 20 times longer on recent wolfSSL master. A self-issued key-rollover CA loaded as trusted then also ends the chain. Ignored by wolfSSL that does not have it |
 
 **DTLS needs wolfSSL master.** The plugin calls `wolfSSL_disable_cookie()`,
 which was added after 5.9.4. With an older wolfSSL, or one built without
