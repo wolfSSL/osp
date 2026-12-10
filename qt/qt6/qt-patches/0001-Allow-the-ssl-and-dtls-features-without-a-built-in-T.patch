@@ -1,0 +1,42 @@
+From 264fb1f5d7d65090054492b632d933c6fd63f3f9 Mon Sep 17 00:00:00 2001
+From: miyazakh <hide@wolfssl.com>
+Date: Thu, 3 Dec 2026 00:35:56 +0000
+Subject: [PATCH] Allow the ssl and dtls features without a built-in TLS
+ backend
+
+TLS backends are plugins loaded at run time, so a backend can be built
+outside Qt. Keep the built-in backends as the default, but let -ssl and
+-dtls (FEATURE_ssl, FEATURE_dtls) turn the features on without one.
+---
+ src/network/configure.cmake | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/src/network/configure.cmake b/src/network/configure.cmake
+index 6ccc27d4d8..2f0044b86a 100644
+--- a/src/network/configure.cmake
++++ b/src/network/configure.cmake
+@@ -268,16 +268,19 @@ qt_feature("schannel" PUBLIC
+     DISABLE INPUT_ssl STREQUAL 'no'
+ )
+ qt_feature_definition("schannel" "QT_SCHANNEL")
++# TLS backends are plugins, so ssl and dtls can also be enabled explicitly
++# for a backend that is built outside Qt.
+ qt_feature("ssl" PUBLIC
+     LABEL "SSL"
+-    CONDITION QT_FEATURE_securetransport OR QT_FEATURE_openssl OR QT_FEATURE_schannel
++    AUTODETECT QT_FEATURE_securetransport OR QT_FEATURE_openssl OR QT_FEATURE_schannel
+ )
+ qt_feature_definition("ssl" "QT_NO_SSL" NEGATE VALUE "1")
+ qt_feature("dtls" PUBLIC
+     SECTION "Networking"
+     LABEL "DTLS"
+     PURPOSE "Provides a DTLS implementation"
+-    CONDITION QT_FEATURE_ssl AND QT_FEATURE_openssl AND QT_FEATURE_udpsocket AND TEST_dtls
++    AUTODETECT QT_FEATURE_openssl AND TEST_dtls
++    CONDITION QT_FEATURE_ssl AND QT_FEATURE_udpsocket
+ )
+ qt_feature("ocsp" PUBLIC
+     SECTION "Networking"
+-- 
+2.43.0
+
