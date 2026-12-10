@@ -1,3 +1,42 @@
+diff --git a/configure b/configure
+index cad6b74486..2565036a0b 100755
+--- a/configure
++++ b/configure
+@@ -5236,6 +5236,10 @@ fi
+ #   Project: Library: Security configuration
+ ##
+ 
++# MD5 and DES are not in the FIPS set
++enable_md5=no
++enable_des=no
++
+ # Check whether --enable-des was given.
+ if test "${enable_des+set}" = set; then :
+   enableval=$enable_des;
+@@ -26177,6 +26181,9 @@ fi
+ if test "x$enable_md5" = "xno"; then
+     authmodes=`echo $authmodes | $SED 's/MD5 *//;'`
+ fi
++if test "x$enable_des" = "xno"; then
++    encrmodes=`echo $encrmodes | $SED 's/DES *//;'`
++fi
+ 
+ 
+ 
+diff --git a/configure.d/config_os_misc2 b/configure.d/config_os_misc2
+index 1df9bf0a27..6ac0bad338 100644
+--- a/configure.d/config_os_misc2
++++ b/configure.d/config_os_misc2
+@@ -86,6 +86,9 @@ fi
+ if test "x$enable_md5" = "xno"; then
+     authmodes=`echo $authmodes | $SED 's/MD5 *//;'`
+ fi
++if test "x$enable_des" = "xno"; then
++    encrmodes=`echo $encrmodes | $SED 's/DES *//;'`
++fi
+ AC_SUBST(LNETSNMPLIBS)
+ AC_SUBST(LAGENTLIBS)
+ 
 diff --git a/configure.d/config_project_with_enable b/configure.d/config_project_with_enable
 index daa0ccc0fb..91ac9953d4 100644
 --- a/configure.d/config_project_with_enable
