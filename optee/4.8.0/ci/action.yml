@@ -1,0 +1,32 @@
+name: OP-TEE test setup
+description: Install packages and get the Linux system used for testing, in linux/
+
+runs:
+  using: composite
+  steps:
+    - name: Install packages
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -qy --no-install-recommends \
+          gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-system-arm \
+          python3-cryptography python3-pyelftools device-tree-compiler \
+          bison flex bc libssl-dev libgnutls28-dev uuid-dev cpio cmake
+
+    - name: Get FIPS Ready from the cache
+      uses: actions/cache@v5
+      with:
+        path: fips-ready.zip
+        key: fips-ready-${{ hashFiles('optee/4.8.0/ci/env.sh') }}
+
+    - name: Get Linux from the cache
+      id: linux
+      uses: actions/cache@v5
+      with:
+        path: linux
+        key: optee-linux-${{ hashFiles('optee/4.8.0/ci/env.sh', 'optee/4.8.0/ci/build-linux.sh', 'optee/4.8.0/ci/init.c', 'optee/4.8.0/ci/linux.config') }}
+
+    - name: Build Linux
+      if: steps.linux.outputs.cache-hit != 'true'
+      shell: bash
+      run: optee/4.8.0/ci/build-linux.sh

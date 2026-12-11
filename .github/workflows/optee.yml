@@ -1,0 +1,83 @@
+name: OP-TEE
+
+on:
+  pull_request:
+    paths:
+      - 'optee/**'
+      - '.github/workflows/optee.yml'
+  schedule:
+    - cron: '23 7 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  # Nightly runs use a higher xtest level
+  test:
+    name: Test ${{ matrix.variant }}
+    if: github.event_name != 'schedule' || github.repository_owner == 'wolfSSL'
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [wolfcrypt, fips]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LEVEL: ${{ github.event_name == 'pull_request' && '0' || '15' }}
+      TEST_TIMEOUT: 2400
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./optee/4.8.0/ci
+      - name: Build and boot
+        run: optee/4.8.0/ci/build-core.sh ${{ matrix.variant }}
+      - name: Run xtest
+        run: |
+          optee/4.8.0/ci/test.sh ${{ matrix.variant }} \
+            "-l $LEVEL -t regression" "-l $LEVEL -t pkcs11"
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: logs-${{ matrix.variant }}
+          path: |
+            secure/*.log
+            run/*.log
+
+  # Test with wolfSSL's latest source, to find changes that break the port
+  wolfssl-master:
+    name: Test wolfSSL master
+    if: github.event_name != 'pull_request' && github.repository_owner == 'wolfSSL'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./optee/4.8.0/ci
+      - uses: actions/checkout@v5
+        with:
+          repository: wolfSSL/wolfssl
+          path: wolfssl
+      - name: Build and boot
+        run: WOLFSSL_DIR=$PWD/wolfssl optee/4.8.0/ci/build-core.sh wolfcrypt
+      - name: Run xtest
+        run: optee/4.8.0/ci/test.sh wolfcrypt "-l 0 -t regression" "-l 0 -t pkcs11"
+
+  sweep:
+    name: Build ${{ matrix.variant }} without each algorithm
+    if: github.event_name != 'pull_request' && github.repository_owner == 'wolfSSL'
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [wolfcrypt, fips]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./optee/4.8.0/ci
+      - name: Build and boot
+        run: optee/4.8.0/ci/build-core.sh ${{ matrix.variant }}
+      - name: Sweep
+        run: optee/4.8.0/ci/sweep.sh ${{ matrix.variant }}
