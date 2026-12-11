@@ -1,0 +1,3720 @@
+diff --git a/core/core.mk b/core/core.mk
+index c6acefc127..30235ea5a0 100644
+--- a/core/core.mk
++++ b/core/core.mk
+@@ -157,7 +157,13 @@ endif
+ 
+ libname = $(CFG_CRYPTOLIB_NAME)
+ libdir = $(CFG_CRYPTOLIB_DIR)
++ifeq ($(CFG_CRYPTOLIB_NAME)-$(CFG_WOLFCRYPT_FIPS),wolfcrypt-y)
++# The FIPS module must stay contiguous for its integrity check
++lib-use-ld := y
++lib-ldflags := -r -T $(CFG_CRYPTOLIB_DIR)/fips.ld
++endif
+ include mk/lib.mk
++lib-ldflags :=
+ 
+ base-prefix :=
+ 
+diff --git a/core/crypto.mk b/core/crypto.mk
+index f19e97c762..1935771381 100644
+--- a/core/crypto.mk
++++ b/core/crypto.mk
+@@ -1,4 +1,34 @@
+ CFG_CRYPTO ?= y
++
++###############################################################
++# wolfCrypt specifics
++###############################################################
++
++ifeq ($(CFG_CRYPTOLIB_NAME),wolfcrypt)
++ifneq ($(CFG_ARM64_core),y)
++$(error CFG_CRYPTOLIB_NAME=wolfcrypt needs CFG_ARM64_core=y)
++endif
++# The pager calls OP-TEE's own AES-GCM, which wolfcrypt replaces
++ifeq ($(CFG_WITH_PAGER),y)
++$(error CFG_CRYPTOLIB_NAME=wolfcrypt does not support CFG_WITH_PAGER=y)
++endif
++CFG_CRYPTO_RSASSA_NA1 ?= y
++# Armv8 AES and PMULL instructions, the CPU must have them
++CFG_WOLFCRYPT_ARM_CE ?= $(CFG_ARM64_core)
++ifeq ($(CFG_WOLFCRYPT_ARM_CE),y)
++$(call force,CFG_WITH_VFP,y,required by CFG_WOLFCRYPT_ARM_CE)
++endif
++$(call force,CFG_CRYPTO_WITH_CE,n,not used by wolfcrypt)
++$(call force,CFG_CRYPTO_DES,n,not provided by wolfcrypt)
++$(call force,CFG_CRYPTO_DSA,n,not provided by wolfcrypt)
++$(call force,CFG_CRYPTO_DH,n,not provided by wolfcrypt)
++$(call force,CFG_CRYPTO_SM3,n,not provided by wolfcrypt)
++$(call force,CFG_CRYPTO_SM4,n,not provided by wolfcrypt)
++$(call force,CFG_CRYPTO_SM2_PKE,n,not provided by wolfcrypt)
++$(call force,CFG_CRYPTO_SM2_DSA,n,not provided by wolfcrypt)
++$(call force,CFG_CRYPTO_SM2_KEP,n,not provided by wolfcrypt)
++$(call force,CFG_CRYPTO_X25519,n,not provided by wolfcrypt)
++endif
+ # Select small code size in the crypto library if applicable (for instance
+ # LibTomCrypt has -DLTC_SMALL_CODE)
+ # Note: the compiler flag -Os is not set here but by CFG_CC_OPT_LEVEL
+@@ -79,6 +109,10 @@ endif
+ # Otherwise, you need to implement hw_get_random_bytes() for your platform
+ CFG_WITH_SOFTWARE_PRNG ?= y
+ 
++ifeq ($(CFG_CRYPTOLIB_NAME)-$(CFG_WITH_SOFTWARE_PRNG),wolfcrypt-y)
++$(error wolfcrypt seeds from hw_get_random_bytes(), set CFG_WITH_SOFTWARE_PRNG=n)
++endif
++
+ # Define the maximum size, in bits, for big numbers in the TEE core (privileged
+ # layer).
+ # This value is an upper limit for the key size in any cryptographic algorithm
+diff --git a/core/crypto/sub.mk b/core/crypto/sub.mk
+index 223e5d6ea1..1a2f6e0b0d 100644
+--- a/core/crypto/sub.mk
++++ b/core/crypto/sub.mk
+@@ -1,5 +1,6 @@
+ srcs-y += crypto.c
+ 
++ifneq ($(CFG_CRYPTOLIB_NAME),wolfcrypt)
+ ifeq (y-y,$(CFG_CRYPTO_AES)-$(CFG_CRYPTO_GCM))
+ srcs-y += aes-gcm.c
+ ifneq ($(CFG_CRYPTO_WITH_CE),y)
+@@ -9,14 +10,17 @@ srcs-y += aes-gcm-ghash-tbl.c
+ endif
+ endif
+ endif
++endif
+ 
+ srcs-$(CFG_WITH_USER_TA) += signed_hdr.c
+ 
++ifneq ($(CFG_CRYPTOLIB_NAME),wolfcrypt)
+ ifeq ($(CFG_WITH_SOFTWARE_PRNG),y)
+ srcs-y += rng_fortuna.c
+ else
+ srcs-y += rng_hw.c
+ endif
++endif
+ 
+ ifneq ($(CFG_CRYPTO_CBC_MAC_FROM_CRYPTOLIB),y)
+ srcs-$(CFG_CRYPTO_CBC_MAC) += cbc-mac.c
+diff --git a/core/lib/wolfcrypt/authenc.c b/core/lib/wolfcrypt/authenc.c
+new file mode 100644
+index 0000000000..204ccef24b
+--- /dev/null
++++ b/core/lib/wolfcrypt/authenc.c
+@@ -0,0 +1,529 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <assert.h>
++#include <compiler.h>
++#include <crypto/crypto.h>
++#include <crypto/crypto_impl.h>
++#include <io.h>
++#include <stdlib.h>
++#include <stdlib_ext.h>
++#include <string.h>
++#include <string_ext.h>
++#include <util.h>
++#include <utee_defines.h>
++
++#include "wolf.h"
++#include <wolfssl/wolfcrypt/aes.h>
++
++/* wolfCrypt's streaming state, see wc_AesGcmInit() */
++#define GCM_STREAM_SIZE	(5 * TEE_AES_BLOCK_SIZE)
++
++struct wolf_gcm {
++	struct crypto_authenc_ctx ctx;
++	bool enc;
++	bool payload;
++	size_t tag_len;
++	uint8_t stream[GCM_STREAM_SIZE];
++	Aes aes;
++};
++
++static const struct crypto_authenc_ops wolf_gcm_ops;
++
++static struct wolf_gcm *to_gcm(struct crypto_authenc_ctx *ctx)
++{
++	assert(ctx && ctx->ops == &wolf_gcm_ops);
++
++	return container_of(ctx, struct wolf_gcm, ctx);
++}
++
++static void gcm_clear(struct wolf_gcm *c)
++{
++	/* Part of the context, so wolfCrypt must not free it */
++	c->aes.streamData = NULL;
++	wc_AesFree(&c->aes);
++	memzero_explicit(c->stream, sizeof(c->stream));
++}
++
++static TEE_Result wolf_gcm_init(struct crypto_authenc_ctx *ctx,
++				TEE_OperationMode mode,
++				const uint8_t *key, size_t key_len,
++				const uint8_t *nonce, size_t nonce_len,
++				size_t tag_len, size_t aad_len __unused,
++				size_t payload_len __unused)
++{
++	struct wolf_gcm *c = to_gcm(ctx);
++	uint32_t simd = 0;
++	int ret = 0;
++
++	c->enc = mode == TEE_MODE_ENCRYPT;
++	c->payload = false;
++	c->tag_len = tag_len;
++	gcm_clear(c);
++	ret = wc_AesInit(&c->aes, NULL, INVALID_DEVID);
++	c->aes.streamData = c->stream;
++	c->aes.streamData_sz = sizeof(c->stream);
++	simd = wolf_simd_begin();
++	if (!ret)
++		ret = c->enc ? wc_AesGcmEncryptInit(&c->aes, key, key_len,
++						    nonce, nonce_len) :
++			       wc_AesGcmDecryptInit(&c->aes, key, key_len,
++						    nonce, nonce_len);
++	wolf_simd_end(simd);
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static TEE_Result gcm_update(struct wolf_gcm *c, const uint8_t *src,
++			     size_t len, uint8_t *dst, const uint8_t *aad,
++			     size_t aad_len)
++{
++	uint32_t simd = 0;
++	int ret = 0;
++
++	while ((len || aad_len) && !ret) {
++		size_t n = MIN(len, (size_t)SIMD_CHUNK);
++		size_t a = MIN(aad_len, (size_t)SIMD_CHUNK);
++
++		simd = wolf_simd_begin();
++		ret = c->enc ? wc_AesGcmEncryptUpdate(&c->aes, dst, src, n,
++						      aad, a) :
++			       wc_AesGcmDecryptUpdate(&c->aes, dst, src, n,
++						      aad, a);
++		wolf_simd_end(simd);
++		if (n) {
++			c->payload = true;
++			src += n;
++			dst += n;
++			len -= n;
++		}
++		if (a) {
++			aad += a;
++			aad_len -= a;
++		}
++	}
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static TEE_Result wolf_gcm_update_aad(struct crypto_authenc_ctx *ctx,
++				      const uint8_t *data, size_t len)
++{
++	struct wolf_gcm *c = to_gcm(ctx);
++
++	if (c->payload)
++		return TEE_ERROR_BAD_PARAMETERS;
++
++	return gcm_update(c, NULL, 0, NULL, data, len);
++}
++
++static TEE_Result wolf_gcm_update_payload(struct crypto_authenc_ctx *ctx,
++					  TEE_OperationMode mode __unused,
++					  const uint8_t *src, size_t len,
++					  uint8_t *dst)
++{
++	return gcm_update(to_gcm(ctx), src, len, dst, NULL, 0);
++}
++
++static TEE_Result wolf_gcm_enc_final(struct crypto_authenc_ctx *ctx,
++				     const uint8_t *src, size_t len,
++				     uint8_t *dst, uint8_t *tag,
++				     size_t *tag_len)
++{
++	struct wolf_gcm *c = to_gcm(ctx);
++	TEE_Result res = TEE_SUCCESS;
++	uint32_t simd = 0;
++	int ret = 0;
++
++	if (*tag_len < c->tag_len) {
++		*tag_len = c->tag_len;
++		return TEE_ERROR_SHORT_BUFFER;
++	}
++	res = gcm_update(c, src, len, dst, NULL, 0);
++	if (res)
++		return res;
++	simd = wolf_simd_begin();
++	ret = wc_AesGcmEncryptFinal(&c->aes, tag, c->tag_len);
++	wolf_simd_end(simd);
++	if (ret)
++		return TEE_ERROR_BAD_STATE;
++	*tag_len = c->tag_len;
++
++	return TEE_SUCCESS;
++}
++
++static TEE_Result wolf_gcm_dec_final(struct crypto_authenc_ctx *ctx,
++				     const uint8_t *src, size_t len,
++				     uint8_t *dst, const uint8_t *tag,
++				     size_t tag_len)
++{
++	struct wolf_gcm *c = to_gcm(ctx);
++	TEE_Result res = TEE_SUCCESS;
++	uint32_t simd = 0;
++	int ret = 0;
++
++	if (!tag_len)
++		return TEE_ERROR_SHORT_BUFFER;
++	if (tag_len > TEE_AES_BLOCK_SIZE)
++		return TEE_ERROR_BAD_STATE;
++	res = gcm_update(c, src, len, dst, NULL, 0);
++	if (res)
++		return res;
++	simd = wolf_simd_begin();
++	ret = wc_AesGcmDecryptFinal(&c->aes, tag, tag_len);
++	wolf_simd_end(simd);
++	if (ret == WC_NO_ERR_TRACE(AES_GCM_AUTH_E))
++		return TEE_ERROR_MAC_INVALID;
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static void wolf_gcm_final(struct crypto_authenc_ctx *ctx)
++{
++	gcm_clear(to_gcm(ctx));
++}
++
++static void wolf_gcm_free(struct crypto_authenc_ctx *ctx)
++{
++	struct wolf_gcm *c = to_gcm(ctx);
++
++	gcm_clear(c);
++	free_wipe(c);
++}
++
++static void wolf_gcm_copy(struct crypto_authenc_ctx *dst_ctx,
++			  struct crypto_authenc_ctx *src_ctx)
++{
++	struct wolf_gcm *d = to_gcm(dst_ctx);
++	struct wolf_gcm *s = to_gcm(src_ctx);
++
++	if (s == d)
++		return;
++
++	gcm_clear(d);
++	*d = *s;
++	d->aes.streamData = d->stream;
++}
++
++static const struct crypto_authenc_ops wolf_gcm_ops = {
++	.init = wolf_gcm_init,
++	.update_aad = wolf_gcm_update_aad,
++	.update_payload = wolf_gcm_update_payload,
++	.enc_final = wolf_gcm_enc_final,
++	.dec_final = wolf_gcm_dec_final,
++	.final = wolf_gcm_final,
++	.free_ctx = wolf_gcm_free,
++	.copy_state = wolf_gcm_copy,
++};
++
++TEE_Result crypto_aes_gcm_alloc_ctx(struct crypto_authenc_ctx **ctx)
++{
++	struct wolf_gcm *c = calloc(1, sizeof(*c));
++
++	if (!c)
++		return TEE_ERROR_OUT_OF_MEMORY;
++	c->ctx.ops = &wolf_gcm_ops;
++	*ctx = &c->ctx;
++
++	return TEE_SUCCESS;
++}
++
++#define CCM_NONCE_MAX_LENGTH	13
++#define CCM_TAG_MAX_LENGTH	16
++
++/*
++ * OP-TEE feeds CCM in pieces while wolfCrypt only has a one shot CCM, so
++ * this is SP 800-38C built on the AES block cipher.
++ */
++struct wolf_ccm {
++	struct crypto_authenc_ctx ctx;
++	size_t tag_len;
++	size_t aad_left;
++	size_t payload_left;
++	size_t pos;
++	uint8_t mac[TEE_AES_BLOCK_SIZE];
++	uint8_t s0[TEE_AES_BLOCK_SIZE];
++	Aes aes;
++};
++
++static const struct crypto_authenc_ops wolf_ccm_ops;
++
++static struct wolf_ccm *to_ccm(struct crypto_authenc_ctx *ctx)
++{
++	assert(ctx && ctx->ops == &wolf_ccm_ops);
++
++	return container_of(ctx, struct wolf_ccm, ctx);
++}
++
++static int ccm_mac(struct wolf_ccm *c, const uint8_t *data, size_t len)
++{
++	uint32_t simd = 0;
++	int ret = 0;
++
++	while (len && !ret) {
++		size_t n = MIN(len, (size_t)SIMD_CHUNK);
++
++		len -= n;
++		simd = wolf_simd_begin();
++		while (n-- && !ret) {
++			c->mac[c->pos++] ^= *data++;
++			if (c->pos == sizeof(c->mac)) {
++				ret = wc_AesEncryptDirect(&c->aes, c->mac,
++							  c->mac);
++				c->pos = 0;
++			}
++		}
++		wolf_simd_end(simd);
++	}
++
++	return ret;
++}
++
++static int ccm_mac_pad(struct wolf_ccm *c)
++{
++	uint32_t simd = 0;
++	int ret = 0;
++
++	if (!c->pos)
++		return 0;
++	c->pos = 0;
++	simd = wolf_simd_begin();
++	ret = wc_AesEncryptDirect(&c->aes, c->mac, c->mac);
++	wolf_simd_end(simd);
++
++	return ret;
++}
++
++static TEE_Result wolf_ccm_init(struct crypto_authenc_ctx *ctx,
++				TEE_OperationMode mode __unused,
++				const uint8_t *key, size_t key_len,
++				const uint8_t *nonce, size_t nonce_len,
++				size_t tag_len, size_t aad_len,
++				size_t payload_len)
++{
++	struct wolf_ccm *c = to_ccm(ctx);
++	uint8_t b[TEE_AES_BLOCK_SIZE] = { 0 };
++	size_t len = payload_len;
++	size_t n = 0;
++	size_t q = 0;
++	uint32_t simd = 0;
++	int ret = 0;
++
++	if (!key || nonce_len < 7 || nonce_len > CCM_NONCE_MAX_LENGTH ||
++	    payload_len > INT_MAX || aad_len > INT_MAX)
++		return TEE_ERROR_BAD_PARAMETERS;
++	if (tag_len < 4 || tag_len > CCM_TAG_MAX_LENGTH || tag_len % 2)
++		return TEE_ERROR_NOT_SUPPORTED;
++
++	c->tag_len = tag_len;
++	c->aad_left = aad_len;
++	c->payload_left = payload_len;
++	c->pos = 0;
++	memset(c->mac, 0, sizeof(c->mac));
++	q = 15 - nonce_len;
++
++	wc_AesFree(&c->aes);
++	ret = wc_AesInit(&c->aes, NULL, INVALID_DEVID);
++
++	/* Counter block 0 encrypts the tag, the payload starts at 1 */
++	b[0] = q - 1;
++	memcpy(b + 1, nonce, nonce_len);
++	memset(c->s0, 0, sizeof(c->s0));
++	simd = wolf_simd_begin();
++	if (!ret)
++		ret = wc_AesSetKey(&c->aes, key, key_len, b, AES_ENCRYPTION);
++	if (!ret)
++		ret = wc_AesCtrEncrypt(&c->aes, c->s0, c->s0, sizeof(c->s0));
++	wolf_simd_end(simd);
++
++	b[0] |= (aad_len ? 0x40 : 0) | ((tag_len - 2) / 2) << 3;
++	for (n = 0; n < q; n++) {
++		b[15 - n] = len & 0xff;
++		len >>= 8;
++	}
++	if (len) {
++		memzero_explicit(b, sizeof(b));
++		return TEE_ERROR_BAD_PARAMETERS;
++	}
++	if (!ret)
++		ret = ccm_mac(c, b, sizeof(b));
++
++	if (!ret && aad_len) {
++		size_t hdr = 2;
++
++		if (aad_len < 0xff00) {
++			put_be16(b, aad_len);
++		} else {
++			b[0] = 0xff;
++			b[1] = 0xfe;
++			put_be32(b + 2, aad_len);
++			hdr = 6;
++		}
++		ret = ccm_mac(c, b, hdr);
++	}
++	memzero_explicit(b, sizeof(b));
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static TEE_Result wolf_ccm_update_aad(struct crypto_authenc_ctx *ctx,
++				      const uint8_t *data, size_t len)
++{
++	struct wolf_ccm *c = to_ccm(ctx);
++	int ret = 0;
++
++	if (len > c->aad_left)
++		return TEE_ERROR_BAD_STATE;
++	ret = ccm_mac(c, data, len);
++	c->aad_left -= len;
++	if (!ret && !c->aad_left)
++		ret = ccm_mac_pad(c);
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static int ccm_ctr(struct wolf_ccm *c, uint8_t *dst, const uint8_t *src,
++		   size_t len)
++{
++	uint32_t simd = 0;
++	int ret = 0;
++
++	while (len && !ret) {
++		size_t n = MIN(len, (size_t)SIMD_CHUNK);
++
++		simd = wolf_simd_begin();
++		ret = wc_AesCtrEncrypt(&c->aes, dst, src, n);
++		wolf_simd_end(simd);
++		src += n;
++		dst += n;
++		len -= n;
++	}
++
++	return ret;
++}
++
++static TEE_Result wolf_ccm_update_payload(struct crypto_authenc_ctx *ctx,
++					  TEE_OperationMode mode,
++					  const uint8_t *src, size_t len,
++					  uint8_t *dst)
++{
++	struct wolf_ccm *c = to_ccm(ctx);
++	int ret = 0;
++
++	if (!len)
++		return TEE_SUCCESS;
++	if (c->aad_left || len > c->payload_left)
++		return TEE_ERROR_BAD_STATE;
++	c->payload_left -= len;
++	if (mode == TEE_MODE_ENCRYPT)
++		ret = ccm_mac(c, src, len);
++	if (!ret)
++		ret = ccm_ctr(c, dst, src, len);
++	if (!ret && mode != TEE_MODE_ENCRYPT)
++		ret = ccm_mac(c, dst, len);
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static TEE_Result ccm_tag(struct wolf_ccm *c)
++{
++	size_t n = 0;
++
++	if (c->aad_left || c->payload_left || ccm_mac_pad(c))
++		return TEE_ERROR_BAD_STATE;
++	for (n = 0; n < sizeof(c->mac); n++)
++		c->mac[n] ^= c->s0[n];
++
++	return TEE_SUCCESS;
++}
++
++static TEE_Result wolf_ccm_enc_final(struct crypto_authenc_ctx *ctx,
++				     const uint8_t *src, size_t len,
++				     uint8_t *dst, uint8_t *tag,
++				     size_t *tag_len)
++{
++	struct wolf_ccm *c = to_ccm(ctx);
++	TEE_Result res = TEE_SUCCESS;
++
++	if (*tag_len < c->tag_len) {
++		*tag_len = c->tag_len;
++		return TEE_ERROR_SHORT_BUFFER;
++	}
++	res = wolf_ccm_update_payload(ctx, TEE_MODE_ENCRYPT, src, len, dst);
++	if (!res)
++		res = ccm_tag(c);
++	if (res)
++		return res;
++	*tag_len = c->tag_len;
++	memcpy(tag, c->mac, c->tag_len);
++
++	return TEE_SUCCESS;
++}
++
++static TEE_Result wolf_ccm_dec_final(struct crypto_authenc_ctx *ctx,
++				     const uint8_t *src, size_t len,
++				     uint8_t *dst, const uint8_t *tag,
++				     size_t tag_len)
++{
++	struct wolf_ccm *c = to_ccm(ctx);
++	TEE_Result res = TEE_SUCCESS;
++
++	if (!tag_len)
++		return TEE_ERROR_SHORT_BUFFER;
++	if (tag_len != c->tag_len)
++		return TEE_ERROR_MAC_INVALID;
++	res = wolf_ccm_update_payload(ctx, TEE_MODE_DECRYPT, src, len, dst);
++	if (!res)
++		res = ccm_tag(c);
++	if (!res && consttime_memcmp(c->mac, tag, tag_len))
++		res = TEE_ERROR_MAC_INVALID;
++
++	return res;
++}
++
++static void wolf_ccm_final(struct crypto_authenc_ctx *ctx)
++{
++	wc_AesFree(&to_ccm(ctx)->aes);
++}
++
++static void wolf_ccm_free(struct crypto_authenc_ctx *ctx)
++{
++	struct wolf_ccm *c = to_ccm(ctx);
++
++	wc_AesFree(&c->aes);
++	free_wipe(c);
++}
++
++static void wolf_ccm_copy(struct crypto_authenc_ctx *dst_ctx,
++			  struct crypto_authenc_ctx *src_ctx)
++{
++	struct wolf_ccm *d = to_ccm(dst_ctx);
++	struct wolf_ccm *s = to_ccm(src_ctx);
++
++	if (s == d)
++		return;
++
++	wc_AesFree(&d->aes);
++	*d = *s;
++}
++
++static const struct crypto_authenc_ops wolf_ccm_ops = {
++	.init = wolf_ccm_init,
++	.update_aad = wolf_ccm_update_aad,
++	.update_payload = wolf_ccm_update_payload,
++	.enc_final = wolf_ccm_enc_final,
++	.dec_final = wolf_ccm_dec_final,
++	.final = wolf_ccm_final,
++	.free_ctx = wolf_ccm_free,
++	.copy_state = wolf_ccm_copy,
++};
++
++TEE_Result crypto_aes_ccm_alloc_ctx(struct crypto_authenc_ctx **ctx)
++{
++	struct wolf_ccm *c = calloc(1, sizeof(*c));
++
++	if (!c)
++		return TEE_ERROR_OUT_OF_MEMORY;
++	c->ctx.ops = &wolf_ccm_ops;
++	*ctx = &c->ctx;
++
++	return TEE_SUCCESS;
++}
+diff --git a/core/lib/wolfcrypt/bignum.c b/core/lib/wolfcrypt/bignum.c
+new file mode 100644
+index 0000000000..a2c9ef3708
+--- /dev/null
++++ b/core/lib/wolfcrypt/bignum.c
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <assert.h>
++#include <crypto/crypto.h>
++#include <kernel/panic.h>
++#include <stdlib.h>
++#include <string.h>
++#include <string_ext.h>
++#include <util.h>
++
++#include "wolf.h"
++
++/* Big endian magnitude without leading zeros; the core never does math. */
++struct bignum {
++	size_t size;
++	size_t len;
++	uint8_t data[];
++};
++
++size_t crypto_bignum_num_bytes(struct bignum *a)
++{
++	assert(a);
++	return a->len;
++}
++
++size_t crypto_bignum_num_bits(struct bignum *a)
++{
++	size_t bits = 0;
++	uint8_t top = 0;
++
++	assert(a);
++	if (!a->len)
++		return 0;
++	bits = (a->len - 1) * 8;
++	for (top = a->data[0]; top; top >>= 1)
++		bits++;
++
++	return bits;
++}
++
++int32_t crypto_bignum_compare(struct bignum *a, struct bignum *b)
++{
++	assert(a && b);
++	if (a->len != b->len)
++		return CMP_TRILEAN(a->len, b->len);
++
++	return CMP_TRILEAN(memcmp(a->data, b->data, a->len), 0);
++}
++
++void crypto_bignum_bn2bin(const struct bignum *from, uint8_t *to)
++{
++	assert(from && to);
++	memcpy(to, from->data, from->len);
++}
++
++bool wolf_bn2bin_pad(const struct bignum *bn, uint8_t *buf, size_t len)
++{
++	if (bn->len > len)
++		return false;
++	memset(buf, 0, len - bn->len);
++	memcpy(buf + len - bn->len, bn->data, bn->len);
++
++	return true;
++}
++
++TEE_Result crypto_bignum_bin2bn(const uint8_t *from, size_t fromsize,
++				struct bignum *to)
++{
++	assert(from && to);
++	while (fromsize && !*from) {
++		from++;
++		fromsize--;
++	}
++	if (fromsize > to->size)
++		return TEE_ERROR_BAD_PARAMETERS;
++
++	memcpy(to->data, from, fromsize);
++	memzero_explicit(to->data + fromsize, to->size - fromsize);
++	to->len = fromsize;
++
++	return TEE_SUCCESS;
++}
++
++void crypto_bignum_copy(struct bignum *to, const struct bignum *from)
++{
++	assert(from && to);
++	if (crypto_bignum_bin2bn(from->data, from->len, to))
++		panic();
++}
++
++struct bignum *crypto_bignum_allocate(size_t size_bits)
++{
++	struct bignum *bn = NULL;
++	size_t sz = MIN(size_bits, (size_t)CFG_CORE_BIGNUM_MAX_BITS);
++
++	sz = ROUNDUP(sz, 64) / 8;
++	bn = calloc(1, sizeof(*bn) + sz);
++	if (bn)
++		bn->size = sz;
++
++	return bn;
++}
++
++void crypto_bignum_free(struct bignum **s)
++{
++	assert(s);
++	if (*s)
++		crypto_bignum_clear(*s);
++	free(*s);
++	*s = NULL;
++}
++
++void crypto_bignum_clear(struct bignum *s)
++{
++	memzero_explicit(s->data, s->size);
++	s->len = 0;
++}
+diff --git a/core/lib/wolfcrypt/cipher.c b/core/lib/wolfcrypt/cipher.c
+new file mode 100644
+index 0000000000..ab57069de8
+--- /dev/null
++++ b/core/lib/wolfcrypt/cipher.c
+@@ -0,0 +1,320 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <assert.h>
++#include <compiler.h>
++#include <crypto/crypto.h>
++#include <crypto/crypto_impl.h>
++#include <stdlib.h>
++#include <stdlib_ext.h>
++#include <string.h>
++#include <string_ext.h>
++#include <util.h>
++#include <utee_defines.h>
++
++#include "wolf.h"
++#include <wolfssl/wolfcrypt/aes.h>
++
++enum wolf_aes_mode { MODE_ECB, MODE_CBC, MODE_CTR };
++
++struct wolf_aes {
++	struct crypto_cipher_ctx ctx;
++	enum wolf_aes_mode mode;
++	bool enc;
++	Aes aes;
++};
++
++static const struct crypto_cipher_ops wolf_aes_ops;
++
++static struct wolf_aes *to_aes(struct crypto_cipher_ctx *ctx)
++{
++	assert(ctx && ctx->ops == &wolf_aes_ops);
++
++	return container_of(ctx, struct wolf_aes, ctx);
++}
++
++static TEE_Result wolf_aes_init(struct crypto_cipher_ctx *ctx,
++				TEE_OperationMode mode,
++				const uint8_t *key1, size_t key1_len,
++				const uint8_t *key2 __unused,
++				size_t key2_len __unused,
++				const uint8_t *iv, size_t iv_len)
++{
++	struct wolf_aes *c = to_aes(ctx);
++	int dir = AES_ENCRYPTION;
++	uint32_t simd = 0;
++	int ret = 0;
++
++	if (c->mode != MODE_ECB && iv_len != TEE_AES_BLOCK_SIZE)
++		return TEE_ERROR_BAD_PARAMETERS;
++
++	c->enc = mode == TEE_MODE_ENCRYPT;
++	if (c->mode != MODE_CTR && !c->enc)
++		dir = AES_DECRYPTION;
++
++	wc_AesFree(&c->aes);
++	ret = wc_AesInit(&c->aes, NULL, INVALID_DEVID);
++	if (!ret) {
++		simd = wolf_simd_begin();
++		ret = wc_AesSetKey(&c->aes, key1, key1_len,
++				   c->mode == MODE_ECB ? NULL : iv, dir);
++		wolf_simd_end(simd);
++	}
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static int aes_crypt(struct wolf_aes *c, uint8_t *dst, const uint8_t *data,
++		     size_t len)
++{
++	switch (c->mode) {
++	case MODE_ECB:
++		return c->enc ? wc_AesEcbEncrypt(&c->aes, dst, data, len) :
++				wc_AesEcbDecrypt(&c->aes, dst, data, len);
++	case MODE_CBC:
++		return c->enc ? wc_AesCbcEncrypt(&c->aes, dst, data, len) :
++				wc_AesCbcDecrypt(&c->aes, dst, data, len);
++	default:
++		return wc_AesCtrEncrypt(&c->aes, dst, data, len);
++	}
++}
++
++static TEE_Result wolf_aes_update(struct crypto_cipher_ctx *ctx,
++				  bool last_block __unused,
++				  const uint8_t *data, size_t len, uint8_t *dst)
++{
++	struct wolf_aes *c = to_aes(ctx);
++	uint32_t simd = 0;
++	int ret = 0;
++
++	while (len && !ret) {
++		size_t n = MIN(len, (size_t)SIMD_CHUNK);
++
++		simd = wolf_simd_begin();
++		ret = aes_crypt(c, dst, data, n);
++		wolf_simd_end(simd);
++		data += n;
++		dst += n;
++		len -= n;
++	}
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static void wolf_aes_final(struct crypto_cipher_ctx *ctx)
++{
++	wc_AesFree(&to_aes(ctx)->aes);
++}
++
++static void wolf_aes_free(struct crypto_cipher_ctx *ctx)
++{
++	struct wolf_aes *c = to_aes(ctx);
++
++	wc_AesFree(&c->aes);
++	free_wipe(c);
++}
++
++static void wolf_aes_copy(struct crypto_cipher_ctx *dst_ctx,
++			  struct crypto_cipher_ctx *src_ctx)
++{
++	struct wolf_aes *d = to_aes(dst_ctx);
++	struct wolf_aes *s = to_aes(src_ctx);
++
++	if (s == d)
++		return;
++
++	assert(d->mode == s->mode);
++	wc_AesFree(&d->aes);
++	*d = *s;
++}
++
++static const struct crypto_cipher_ops wolf_aes_ops = {
++	.init = wolf_aes_init,
++	.update = wolf_aes_update,
++	.final = wolf_aes_final,
++	.free_ctx = wolf_aes_free,
++	.copy_state = wolf_aes_copy,
++};
++
++static TEE_Result __maybe_unused aes_alloc(struct crypto_cipher_ctx **ctx,
++					   enum wolf_aes_mode mode)
++{
++	struct wolf_aes *c = calloc(1, sizeof(*c));
++
++	if (!c)
++		return TEE_ERROR_OUT_OF_MEMORY;
++	c->ctx.ops = &wolf_aes_ops;
++	c->mode = mode;
++	*ctx = &c->ctx;
++
++	return TEE_SUCCESS;
++}
++
++#if defined(CFG_CRYPTO_ECB)
++TEE_Result crypto_aes_ecb_alloc_ctx(struct crypto_cipher_ctx **ctx)
++{
++	return aes_alloc(ctx, MODE_ECB);
++}
++#endif
++
++#if defined(CFG_CRYPTO_CBC)
++TEE_Result crypto_aes_cbc_alloc_ctx(struct crypto_cipher_ctx **ctx)
++{
++	return aes_alloc(ctx, MODE_CBC);
++}
++#endif
++
++#if defined(CFG_CRYPTO_CTR)
++TEE_Result crypto_aes_ctr_alloc_ctx(struct crypto_cipher_ctx **ctx)
++{
++	return aes_alloc(ctx, MODE_CTR);
++}
++#endif
++
++#if defined(CFG_CRYPTO_XTS)
++struct wolf_xts {
++	struct crypto_cipher_ctx ctx;
++	bool enc;
++	XtsAes xts;
++	struct XtsAesStreamData stream;
++};
++
++static const struct crypto_cipher_ops wolf_xts_ops;
++
++static struct wolf_xts *to_xts(struct crypto_cipher_ctx *ctx)
++{
++	assert(ctx && ctx->ops == &wolf_xts_ops);
++
++	return container_of(ctx, struct wolf_xts, ctx);
++}
++
++static TEE_Result wolf_xts_init(struct crypto_cipher_ctx *ctx,
++				TEE_OperationMode mode,
++				const uint8_t *key1, size_t key1_len,
++				const uint8_t *key2, size_t key2_len,
++				const uint8_t *iv, size_t iv_len)
++{
++	struct wolf_xts *c = to_xts(ctx);
++	uint8_t key[2 * TEE_AES_MAX_KEY_SIZE] = { 0 };
++	uint8_t tweak[TEE_AES_BLOCK_SIZE] = { 0 };
++	uint32_t simd = 0;
++	int ret = 0;
++
++	if (key1_len != key2_len || key1_len > sizeof(key) / 2)
++		return TEE_ERROR_BAD_PARAMETERS;
++	if (iv) {
++		if (iv_len != sizeof(tweak))
++			return TEE_ERROR_BAD_PARAMETERS;
++		memcpy(tweak, iv, sizeof(tweak));
++	}
++	memcpy(key, key1, key1_len);
++	memcpy(key + key1_len, key2, key2_len);
++
++	c->enc = mode == TEE_MODE_ENCRYPT;
++	wc_AesXtsFree(&c->xts);
++	ret = wc_AesXtsInit(&c->xts, NULL, INVALID_DEVID);
++	simd = wolf_simd_begin();
++	if (!ret)
++		ret = wc_AesXtsSetKeyNoInit(&c->xts, key, 2 * key1_len,
++					    c->enc ? AES_ENCRYPTION :
++						     AES_DECRYPTION);
++	if (!ret)
++		ret = c->enc ? wc_AesXtsEncryptInit(&c->xts, tweak,
++						    sizeof(tweak), &c->stream) :
++			       wc_AesXtsDecryptInit(&c->xts, tweak,
++						    sizeof(tweak), &c->stream);
++	wolf_simd_end(simd);
++	memzero_explicit(key, sizeof(key));
++	memzero_explicit(tweak, sizeof(tweak));
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static int xts_crypt(struct wolf_xts *c, bool last_block, uint8_t *dst,
++		     const uint8_t *data, size_t len)
++{
++	uint32_t simd = wolf_simd_begin();
++	int ret = 0;
++
++	if (last_block)
++		ret = c->enc ? wc_AesXtsEncryptFinal(&c->xts, dst, data, len,
++						     &c->stream) :
++			       wc_AesXtsDecryptFinal(&c->xts, dst, data, len,
++						     &c->stream);
++	else
++		ret = c->enc ? wc_AesXtsEncryptUpdate(&c->xts, dst, data, len,
++						      &c->stream) :
++			       wc_AesXtsDecryptUpdate(&c->xts, dst, data, len,
++						      &c->stream);
++	wolf_simd_end(simd);
++
++	return ret;
++}
++
++static TEE_Result wolf_xts_update(struct crypto_cipher_ctx *ctx,
++				  bool last_block, const uint8_t *data,
++				  size_t len, uint8_t *dst)
++{
++	struct wolf_xts *c = to_xts(ctx);
++	int ret = 0;
++
++	if (!len)
++		return TEE_SUCCESS;
++
++	/* The final call needs at least one whole block for stealing */
++	while (len >= SIMD_CHUNK + TEE_AES_BLOCK_SIZE && !ret) {
++		ret = xts_crypt(c, false, dst, data, SIMD_CHUNK);
++		data += SIMD_CHUNK;
++		dst += SIMD_CHUNK;
++		len -= SIMD_CHUNK;
++	}
++	if (!ret)
++		ret = xts_crypt(c, last_block, dst, data, len);
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static void wolf_xts_final(struct crypto_cipher_ctx *ctx)
++{
++	wc_AesXtsFree(&to_xts(ctx)->xts);
++}
++
++static void wolf_xts_free(struct crypto_cipher_ctx *ctx)
++{
++	struct wolf_xts *c = to_xts(ctx);
++
++	wc_AesXtsFree(&c->xts);
++	free_wipe(c);
++}
++
++static void wolf_xts_copy(struct crypto_cipher_ctx *dst_ctx,
++			  struct crypto_cipher_ctx *src_ctx)
++{
++	struct wolf_xts *d = to_xts(dst_ctx);
++	struct wolf_xts *s = to_xts(src_ctx);
++
++	if (s == d)
++		return;
++
++	wc_AesXtsFree(&d->xts);
++	*d = *s;
++}
++
++static const struct crypto_cipher_ops wolf_xts_ops = {
++	.init = wolf_xts_init,
++	.update = wolf_xts_update,
++	.final = wolf_xts_final,
++	.free_ctx = wolf_xts_free,
++	.copy_state = wolf_xts_copy,
++};
++
++TEE_Result crypto_aes_xts_alloc_ctx(struct crypto_cipher_ctx **ctx)
++{
++	struct wolf_xts *c = calloc(1, sizeof(*c));
++
++	if (!c)
++		return TEE_ERROR_OUT_OF_MEMORY;
++	c->ctx.ops = &wolf_xts_ops;
++	*ctx = &c->ctx;
++
++	return TEE_SUCCESS;
++}
++#endif /* CFG_CRYPTO_XTS */
+diff --git a/core/lib/wolfcrypt/ecc.c b/core/lib/wolfcrypt/ecc.c
+new file mode 100644
+index 0000000000..cc7693d1de
+--- /dev/null
++++ b/core/lib/wolfcrypt/ecc.c
+@@ -0,0 +1,391 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <crypto/crypto.h>
++#include <crypto/crypto_impl.h>
++#include <stdlib.h>
++#include <stdlib_ext.h>
++#include <string.h>
++#include <string_ext.h>
++#include <trace.h>
++#include <utee_defines.h>
++
++#include "wolf.h"
++#include <wolfssl/wolfcrypt/ecc.h>
++
++#define MAX_ECC	66
++
++static TEE_Result curve_info(uint32_t curve, int *id, size_t *bytes,
++			     size_t *bits)
++{
++	switch (curve) {
++	case TEE_ECC_CURVE_NIST_P192:
++		*id = ECC_SECP192R1;
++		*bits = 192;
++		break;
++	case TEE_ECC_CURVE_NIST_P224:
++		*id = ECC_SECP224R1;
++		*bits = 224;
++		break;
++	case TEE_ECC_CURVE_NIST_P256:
++		*id = ECC_SECP256R1;
++		*bits = 256;
++		break;
++	case TEE_ECC_CURVE_NIST_P384:
++		*id = ECC_SECP384R1;
++		*bits = 384;
++		break;
++	case TEE_ECC_CURVE_NIST_P521:
++		*id = ECC_SECP521R1;
++		*bits = 521;
++		break;
++	default:
++		return TEE_ERROR_NOT_SUPPORTED;
++	}
++	*bytes = (*bits + 7) / 8;
++
++	return TEE_SUCCESS;
++}
++
++static bool algo_matches(uint32_t algo, uint32_t curve)
++{
++	switch (curve) {
++	case TEE_ECC_CURVE_NIST_P192:
++		return algo == TEE_ALG_ECDSA_SHA1;
++	case TEE_ECC_CURVE_NIST_P224:
++		return algo == TEE_ALG_ECDSA_SHA224;
++	case TEE_ECC_CURVE_NIST_P256:
++		return algo == TEE_ALG_ECDSA_SHA256;
++	case TEE_ECC_CURVE_NIST_P384:
++		return algo == TEE_ALG_ECDSA_SHA384;
++	case TEE_ECC_CURVE_NIST_P521:
++		return algo == TEE_ALG_ECDSA_SHA512;
++	default:
++		return false;
++	}
++}
++
++static ecc_key *ecc_new(void)
++{
++	ecc_key *k = calloc(1, sizeof(*k));
++
++	if (k && wc_ecc_init_ex(k, NULL, INVALID_DEVID)) {
++		free(k);
++		k = NULL;
++	}
++
++	return k;
++}
++
++static void ecc_del(ecc_key *k)
++{
++	if (k) {
++		wc_ecc_free(k);
++		free_wipe(k);
++	}
++}
++
++static TEE_Result load_private(struct ecc_keypair *key, ecc_key *k)
++{
++	uint8_t d[MAX_ECC] = { 0 };
++	size_t bytes = 0;
++	size_t bits = 0;
++	int id = 0;
++	int ret = 0;
++	TEE_Result res = curve_info(key->curve, &id, &bytes, &bits);
++
++	if (res)
++		return res;
++	if (!wolf_bn2bin_pad(key->d, d, bytes))
++		return TEE_ERROR_BAD_PARAMETERS;
++
++	ret = wc_ecc_import_private_key_ex(d, bytes, NULL, 0, k, id);
++	memzero_explicit(d, sizeof(d));
++	if (ret)
++		DMSG("ECC private import: %d", ret);
++
++	return ret ? TEE_ERROR_BAD_PARAMETERS : TEE_SUCCESS;
++}
++
++static TEE_Result load_public(struct ecc_public_key *key, ecc_key *k)
++{
++	uint8_t pub[2 * MAX_ECC] = { 0 };
++	size_t bytes = 0;
++	size_t bits = 0;
++	int id = 0;
++	int ret = 0;
++	TEE_Result res = curve_info(key->curve, &id, &bytes, &bits);
++
++	if (res)
++		return res;
++	if (!wolf_bn2bin_pad(key->x, pub, bytes) ||
++	    !wolf_bn2bin_pad(key->y, pub + bytes, bytes))
++		return TEE_ERROR_BAD_PARAMETERS;
++
++	ret = wc_ecc_import_unsigned(k, pub, pub + bytes, NULL, id);
++	if (ret)
++		DMSG("ECC public import: %d", ret);
++
++	return ret ? TEE_ERROR_BAD_PARAMETERS : TEE_SUCCESS;
++}
++
++static void ecc_free_public_key(struct ecc_public_key *s)
++{
++	if (!s)
++		return;
++	crypto_bignum_free(&s->x);
++	crypto_bignum_free(&s->y);
++}
++
++static TEE_Result ecc_generate(struct ecc_keypair *key, size_t key_size)
++{
++	uint8_t buf[3 * MAX_ECC] = { 0 };
++	word32 xl = MAX_ECC;
++	word32 yl = MAX_ECC;
++	word32 dl = MAX_ECC;
++	size_t bytes = 0;
++	size_t bits = 0;
++	ecc_key *k = NULL;
++	int id = 0;
++	int ret = 0;
++	TEE_Result res = curve_info(key->curve, &id, &bytes, &bits);
++
++	if (res)
++		return res;
++	if (key_size != bits)
++		return TEE_ERROR_BAD_PARAMETERS;
++	k = ecc_new();
++	if (!k)
++		return TEE_ERROR_OUT_OF_MEMORY;
++
++	ret = wc_ecc_make_key_ex(wolf_rng_get(), bytes, k, id);
++	if (!ret) {
++		PRIVATE_KEY_UNLOCK();
++		ret = wc_ecc_export_private_raw(k, buf, &xl, buf + MAX_ECC, &yl,
++						buf + 2 * MAX_ECC, &dl);
++		PRIVATE_KEY_LOCK();
++	}
++	wolf_rng_put();
++	ecc_del(k);
++	if (ret) {
++		DMSG("ECC generate: %d", ret);
++		return TEE_ERROR_BAD_PARAMETERS;
++	}
++
++	res = crypto_bignum_bin2bn(buf, xl, key->x);
++	if (!res)
++		res = crypto_bignum_bin2bn(buf + MAX_ECC, yl, key->y);
++	if (!res)
++		res = crypto_bignum_bin2bn(buf + 2 * MAX_ECC, dl, key->d);
++	memzero_explicit(buf, sizeof(buf));
++
++	return res;
++}
++
++static TEE_Result ecc_sign(uint32_t algo, struct ecc_keypair *key,
++			   const uint8_t *msg, size_t msg_len, uint8_t *sig,
++			   size_t *sig_len)
++{
++	uint8_t der[ECC_MAX_SIG_SIZE] = { 0 };
++	uint8_t r[MAX_ECC] = { 0 };
++	uint8_t s[MAX_ECC] = { 0 };
++	word32 der_len = sizeof(der);
++	word32 rl = sizeof(r);
++	word32 sl = sizeof(s);
++	size_t bytes = 0;
++	size_t bits = 0;
++	ecc_key *k = NULL;
++	int id = 0;
++	int ret = 0;
++	TEE_Result res = curve_info(key->curve, &id, &bytes, &bits);
++
++	if (!algo)
++		return TEE_ERROR_BAD_PARAMETERS;
++	if (res)
++		return res;
++	if (!algo_matches(algo, key->curve))
++		return TEE_ERROR_BAD_PARAMETERS;
++	if (*sig_len < 2 * bytes) {
++		*sig_len = 2 * bytes;
++		return TEE_ERROR_SHORT_BUFFER;
++	}
++	k = ecc_new();
++	if (!k)
++		return TEE_ERROR_OUT_OF_MEMORY;
++	res = load_private(key, k);
++	if (res)
++		goto out;
++
++	ret = wc_ecc_sign_hash(msg, msg_len, der, &der_len, wolf_rng_get(), k);
++	wolf_rng_put();
++	if (!ret)
++		ret = wc_ecc_sig_to_rs(der, der_len, r, &rl, s, &sl);
++	if (ret || rl > bytes || sl > bytes) {
++		DMSG("ECDSA sign: %d", ret);
++		res = TEE_ERROR_GENERIC;
++		goto out;
++	}
++
++	*sig_len = 2 * bytes;
++	memset(sig, 0, *sig_len);
++	memcpy(sig + bytes - rl, r, rl);
++	memcpy(sig + 2 * bytes - sl, s, sl);
++out:
++	ecc_del(k);
++
++	return res;
++}
++
++static TEE_Result ecc_verify(uint32_t algo, struct ecc_public_key *key,
++			     const uint8_t *msg, size_t msg_len,
++			     const uint8_t *sig, size_t sig_len)
++{
++	uint8_t der[ECC_MAX_SIG_SIZE] = { 0 };
++	word32 der_len = sizeof(der);
++	size_t bytes = 0;
++	size_t bits = 0;
++	ecc_key *k = NULL;
++	int ok = 0;
++	int id = 0;
++	int ret = 0;
++	TEE_Result res = curve_info(key->curve, &id, &bytes, &bits);
++
++	if (res || !algo_matches(algo, key->curve) || sig_len != 2 * bytes)
++		return TEE_ERROR_BAD_PARAMETERS;
++
++	ret = wc_ecc_rs_raw_to_sig(sig, bytes, sig + bytes, bytes, der,
++				   &der_len);
++	if (ret)
++		return TEE_ERROR_SIGNATURE_INVALID;
++
++	k = ecc_new();
++	if (!k)
++		return TEE_ERROR_OUT_OF_MEMORY;
++	res = load_public(key, k);
++	if (!res) {
++		ret = wc_ecc_verify_hash(der, der_len, msg, msg_len, &ok, k);
++		if (ret || ok != 1) {
++			DMSG("ECDSA verify: %d", ret);
++			res = TEE_ERROR_SIGNATURE_INVALID;
++		}
++	}
++	ecc_del(k);
++
++	return res;
++}
++
++static TEE_Result ecc_shared_secret(struct ecc_keypair *private_key,
++				    struct ecc_public_key *public_key,
++				    void *secret, unsigned long *secret_len)
++{
++	TEE_Result res = TEE_ERROR_OUT_OF_MEMORY;
++	ecc_key *priv = ecc_new();
++	ecc_key *pub = ecc_new();
++	word32 len = *secret_len;
++	WC_RNG *rng = NULL;
++	int ret = 0;
++
++	if (!priv || !pub)
++		goto out;
++	res = load_private(private_key, priv);
++	if (!res)
++		res = load_public(public_key, pub);
++	if (res)
++		goto out;
++
++	rng = wolf_rng_get();
++	ret = wc_ecc_set_rng(priv, rng);
++	if (!ret) {
++		PRIVATE_KEY_UNLOCK();
++		ret = wc_ecc_shared_secret(priv, pub, secret, &len);
++		PRIVATE_KEY_LOCK();
++	}
++	wolf_rng_put();
++	if (ret) {
++		DMSG("ECDH: %d", ret);
++		res = ret == WC_NO_ERR_TRACE(BUFFER_E) ?
++		      TEE_ERROR_SHORT_BUFFER : TEE_ERROR_BAD_PARAMETERS;
++		goto out;
++	}
++	*secret_len = len;
++out:
++	ecc_del(priv);
++	ecc_del(pub);
++
++	return res;
++}
++
++static const struct crypto_ecc_keypair_ops ecc_keypair_ops = {
++	.generate = ecc_generate,
++	.sign = ecc_sign,
++	.shared_secret = ecc_shared_secret,
++};
++
++static const struct crypto_ecc_public_ops ecc_public_key_ops = {
++	.free = ecc_free_public_key,
++	.verify = ecc_verify,
++};
++
++const struct crypto_ecc_keypair_ops *
++crypto_asym_get_ecc_keypair_ops(uint32_t key_type)
++{
++	switch (key_type) {
++	case TEE_TYPE_ECDSA_KEYPAIR:
++	case TEE_TYPE_ECDH_KEYPAIR:
++		return &ecc_keypair_ops;
++	default:
++		return NULL;
++	}
++}
++
++const struct crypto_ecc_public_ops *
++crypto_asym_get_ecc_public_ops(uint32_t key_type)
++{
++	switch (key_type) {
++	case TEE_TYPE_ECDSA_PUBLIC_KEY:
++	case TEE_TYPE_ECDH_PUBLIC_KEY:
++		return &ecc_public_key_ops;
++	default:
++		return NULL;
++	}
++}
++
++TEE_Result crypto_asym_alloc_ecc_keypair(struct ecc_keypair *s,
++					 uint32_t key_type,
++					 size_t key_size_bits)
++{
++	memset(s, 0, sizeof(*s));
++	s->ops = crypto_asym_get_ecc_keypair_ops(key_type);
++	if (!s->ops)
++		return TEE_ERROR_NOT_IMPLEMENTED;
++
++	s->d = crypto_bignum_allocate(key_size_bits);
++	s->x = crypto_bignum_allocate(key_size_bits);
++	s->y = crypto_bignum_allocate(key_size_bits);
++	if (!s->d || !s->x || !s->y) {
++		crypto_bignum_free(&s->d);
++		crypto_bignum_free(&s->x);
++		crypto_bignum_free(&s->y);
++		return TEE_ERROR_OUT_OF_MEMORY;
++	}
++
++	return TEE_SUCCESS;
++}
++
++TEE_Result crypto_asym_alloc_ecc_public_key(struct ecc_public_key *s,
++					    uint32_t key_type,
++					    size_t key_size_bits)
++{
++	memset(s, 0, sizeof(*s));
++	s->ops = crypto_asym_get_ecc_public_ops(key_type);
++	if (!s->ops)
++		return TEE_ERROR_NOT_IMPLEMENTED;
++
++	s->x = crypto_bignum_allocate(key_size_bits);
++	s->y = crypto_bignum_allocate(key_size_bits);
++	if (!s->x || !s->y) {
++		crypto_bignum_free(&s->x);
++		crypto_bignum_free(&s->y);
++		return TEE_ERROR_OUT_OF_MEMORY;
++	}
++
++	return TEE_SUCCESS;
++}
+diff --git a/core/lib/wolfcrypt/ed25519.c b/core/lib/wolfcrypt/ed25519.c
+new file mode 100644
+index 0000000000..98c452a58a
+--- /dev/null
++++ b/core/lib/wolfcrypt/ed25519.c
+@@ -0,0 +1,175 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <crypto/crypto.h>
++#include <stdlib.h>
++#include <string.h>
++#include <string_ext.h>
++#include <trace.h>
++
++#include "wolf.h"
++#include <wolfssl/wolfcrypt/ed25519.h>
++
++#define KEY_BITS	256
++
++TEE_Result crypto_acipher_alloc_ed25519_keypair(struct ed25519_keypair *key,
++						size_t key_size)
++{
++	if (!key || key_size != KEY_BITS)
++		return TEE_ERROR_BAD_PARAMETERS;
++
++	memset(key, 0, sizeof(*key));
++	key->priv = calloc(1, ED25519_KEY_SIZE);
++	key->pub = calloc(1, ED25519_PUB_KEY_SIZE);
++	if (!key->priv || !key->pub) {
++		free(key->priv);
++		free(key->pub);
++		return TEE_ERROR_OUT_OF_MEMORY;
++	}
++
++	return TEE_SUCCESS;
++}
++
++TEE_Result
++crypto_acipher_alloc_ed25519_public_key(struct ed25519_public_key *key,
++					size_t key_size)
++{
++	if (!key || key_size != KEY_BITS)
++		return TEE_ERROR_BAD_PARAMETERS;
++
++	memset(key, 0, sizeof(*key));
++	key->pub = calloc(1, ED25519_PUB_KEY_SIZE);
++
++	return key->pub ? TEE_SUCCESS : TEE_ERROR_OUT_OF_MEMORY;
++}
++
++TEE_Result crypto_acipher_gen_ed25519_key(struct ed25519_keypair *key,
++					  size_t key_size)
++{
++	uint8_t priv[ED25519_PRV_KEY_SIZE] = { 0 };
++	word32 priv_len = sizeof(priv);
++	word32 pub_len = ED25519_PUB_KEY_SIZE;
++	ed25519_key k = { };
++	int ret = 0;
++
++	if (key_size != KEY_BITS)
++		return TEE_ERROR_BAD_PARAMETERS;
++
++	ret = wc_ed25519_init(&k);
++	if (ret)
++		return TEE_ERROR_BAD_STATE;
++	ret = wc_ed25519_make_key(wolf_rng_get(), ED25519_KEY_SIZE, &k);
++	if (!ret) {
++		PRIVATE_KEY_UNLOCK();
++		ret = wc_ed25519_export_key(&k, priv, &priv_len, key->pub,
++					    &pub_len);
++		PRIVATE_KEY_LOCK();
++	}
++	wolf_rng_put();
++	if (!ret)
++		memcpy(key->priv, priv, ED25519_KEY_SIZE);
++	memzero_explicit(priv, sizeof(priv));
++	wc_ed25519_free(&k);
++
++	return ret ? TEE_ERROR_BAD_PARAMETERS : TEE_SUCCESS;
++}
++
++static TEE_Result sign(struct ed25519_keypair *key, const uint8_t *msg,
++		       size_t msg_len, uint8_t *sig, size_t *sig_len,
++		       int type, const uint8_t *ctx, size_t ctxlen)
++{
++	word32 len = ED25519_SIG_SIZE;
++	ed25519_key k = { };
++	int ret = 0;
++
++	if (!key || !sig_len || ctxlen > UINT8_MAX || msg_len > UINT32_MAX)
++		return TEE_ERROR_BAD_PARAMETERS;
++	if (*sig_len < ED25519_SIG_SIZE) {
++		*sig_len = ED25519_SIG_SIZE;
++		return TEE_ERROR_SHORT_BUFFER;
++	}
++
++	ret = wc_ed25519_init(&k);
++	if (!ret)
++		ret = wc_ed25519_import_private_key(key->priv,
++						    ED25519_KEY_SIZE, key->pub,
++						    ED25519_PUB_KEY_SIZE, &k);
++	if (!ret && type == Ed25519)
++		ret = wc_ed25519_sign_msg(msg, msg_len, sig, &len, &k);
++	else if (!ret && type == Ed25519ctx)
++		ret = wc_ed25519ctx_sign_msg(msg, msg_len, sig, &len, &k, ctx,
++					     ctxlen);
++	else if (!ret)
++		ret = wc_ed25519ph_sign_msg(msg, msg_len, sig, &len, &k, ctx,
++					    ctxlen);
++	wc_ed25519_free(&k);
++	if (ret) {
++		DMSG("Ed25519 sign: %d", ret);
++		return TEE_ERROR_BAD_PARAMETERS;
++	}
++	*sig_len = len;
++
++	return TEE_SUCCESS;
++}
++
++static TEE_Result verify(struct ed25519_public_key *key, const uint8_t *msg,
++			 size_t msg_len, const uint8_t *sig, size_t sig_len,
++			 int type, const uint8_t *ctx, size_t ctxlen)
++{
++	ed25519_key k = { };
++	int ok = 0;
++	int ret = 0;
++
++	if (!key || ctxlen > UINT8_MAX || msg_len > UINT32_MAX ||
++	    sig_len > UINT32_MAX)
++		return TEE_ERROR_BAD_PARAMETERS;
++
++	ret = wc_ed25519_init(&k);
++	if (!ret)
++		ret = wc_ed25519_import_public(key->pub, ED25519_PUB_KEY_SIZE,
++					       &k);
++	if (!ret && type == Ed25519)
++		ret = wc_ed25519_verify_msg(sig, sig_len, msg, msg_len, &ok,
++					    &k);
++	else if (!ret && type == Ed25519ctx)
++		ret = wc_ed25519ctx_verify_msg(sig, sig_len, msg, msg_len, &ok,
++					       &k, ctx, ctxlen);
++	else if (!ret)
++		ret = wc_ed25519ph_verify_msg(sig, sig_len, msg, msg_len, &ok,
++					      &k, ctx, ctxlen);
++	wc_ed25519_free(&k);
++
++	return !ret && ok == 1 ? TEE_SUCCESS : TEE_ERROR_SIGNATURE_INVALID;
++}
++
++TEE_Result crypto_acipher_ed25519_sign(struct ed25519_keypair *key,
++				       const uint8_t *msg, size_t msg_len,
++				       uint8_t *sig, size_t *sig_len)
++{
++	return sign(key, msg, msg_len, sig, sig_len, Ed25519, NULL, 0);
++}
++
++TEE_Result crypto_acipher_ed25519ctx_sign(struct ed25519_keypair *key,
++					  const uint8_t *msg, size_t msg_len,
++					  uint8_t *sig, size_t *sig_len,
++					  bool ph_flag, const uint8_t *ctx,
++					  size_t ctxlen)
++{
++	return sign(key, msg, msg_len, sig, sig_len,
++		    ph_flag ? Ed25519ph : Ed25519ctx, ctx, ctxlen);
++}
++
++TEE_Result crypto_acipher_ed25519_verify(struct ed25519_public_key *key,
++					 const uint8_t *msg, size_t msg_len,
++					 const uint8_t *sig, size_t sig_len)
++{
++	return verify(key, msg, msg_len, sig, sig_len, Ed25519, NULL, 0);
++}
++
++TEE_Result crypto_acipher_ed25519ctx_verify(struct ed25519_public_key *key,
++					    const uint8_t *msg, size_t msg_len,
++					    const uint8_t *sig, size_t sig_len,
++					    bool ph_flag, const uint8_t *ctx,
++					    size_t ctxlen)
++{
++	return verify(key, msg, msg_len, sig, sig_len,
++		      ph_flag ? Ed25519ph : Ed25519ctx, ctx, ctxlen);
++}
+diff --git a/core/lib/wolfcrypt/fips.ld b/core/lib/wolfcrypt/fips.ld
+new file mode 100644
+index 0000000000..eafbcf8f1f
+--- /dev/null
++++ b/core/lib/wolfcrypt/fips.ld
+@@ -0,0 +1,57 @@
++/* SPDX-License-Identifier: BSD-2-Clause */
++/*
++ * Pre-link wolfCrypt so the FIPS module is one text and one rodata section.
++ * The core is linked with --sort-section=alignment and --gc-sections, which
++ * would otherwise reorder and drop pieces of the range that is hashed.
++ */
++SECTIONS
++{
++	.text.wolfcrypt_fips 0 : {
++		*wolfssl/wolfcrypt/src/wolfcrypt_first.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/hmac.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/random.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/kdf.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/rsa.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/ecc.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/aes.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/port/arm/armv8-aes-asm.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/sha.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/sha256.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/port/arm/armv8-sha256-asm.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/sha512.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/port/arm/armv8-sha512-asm.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/sha3.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/port/arm/armv8-sha3-asm.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/cmac.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/ed25519.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/port/arm/armv8-curve25519.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/pwdbased.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/fips.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/fips_test.o(.text .text.*)
++		*wolfssl/wolfcrypt/src/wolfcrypt_last.o(.text .text.*)
++	}
++	.rodata.wolfcrypt_fips 0 : {
++		*wolfssl/wolfcrypt/src/wolfcrypt_first.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/hmac.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/random.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/kdf.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/rsa.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/ecc.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/aes.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/port/arm/armv8-aes-asm.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/sha.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/sha256.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/port/arm/armv8-sha256-asm.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/sha512.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/port/arm/armv8-sha512-asm.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/sha3.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/port/arm/armv8-sha3-asm.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/cmac.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/ed25519.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/port/arm/armv8-curve25519.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/pwdbased.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/fips.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/fips_test.o(.rodata .rodata.*)
++		*wolfssl/wolfcrypt/src/wolfcrypt_last.o(.rodata .rodata.*)
++	}
++}
+diff --git a/core/lib/wolfcrypt/hash.c b/core/lib/wolfcrypt/hash.c
+new file mode 100644
+index 0000000000..f07bb5ae8f
+--- /dev/null
++++ b/core/lib/wolfcrypt/hash.c
+@@ -0,0 +1,359 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <assert.h>
++#include <compiler.h>
++#include <crypto/crypto.h>
++#include <crypto/crypto_impl.h>
++#include <kernel/panic.h>
++#include <stdlib.h>
++#include <stdlib_ext.h>
++#include <string.h>
++#include <string_ext.h>
++#include <util.h>
++#include <utee_defines.h>
++
++#include "wolf.h"
++#include <wolfssl/wolfcrypt/sha3.h>
++
++struct wolf_hash {
++	struct crypto_hash_ctx ctx;
++	enum wc_HashType type;
++	wc_HashAlg alg;
++};
++
++static const struct crypto_hash_ops wolf_hash_ops;
++
++static struct wolf_hash *to_hash(struct crypto_hash_ctx *ctx)
++{
++	assert(ctx && ctx->ops == &wolf_hash_ops);
++
++	return container_of(ctx, struct wolf_hash, ctx);
++}
++
++static TEE_Result wolf_hash_init(struct crypto_hash_ctx *ctx)
++{
++	struct wolf_hash *h = to_hash(ctx);
++
++	wc_HashFree(&h->alg, h->type);
++
++	return wc_HashInit(&h->alg, h->type) ? TEE_ERROR_BAD_STATE :
++					       TEE_SUCCESS;
++}
++
++static TEE_Result wolf_hash_update(struct crypto_hash_ctx *ctx,
++				   const uint8_t *data, size_t len)
++{
++	struct wolf_hash *h = to_hash(ctx);
++	int ret = 0;
++
++	while (len && !ret) {
++		size_t n = MIN(len, (size_t)MAX_CHUNK);
++
++		ret = wc_HashUpdate(&h->alg, h->type, data, n);
++		data += n;
++		len -= n;
++	}
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static TEE_Result wolf_hash_final(struct crypto_hash_ctx *ctx, uint8_t *digest,
++				  size_t len)
++{
++	struct wolf_hash *h = to_hash(ctx);
++	uint8_t buf[WC_MAX_DIGEST_SIZE] = { 0 };
++	int sz = wc_HashGetDigestSize(h->type);
++
++	if (!len)
++		return TEE_ERROR_BAD_PARAMETERS;
++	if (sz <= 0 || wc_HashFinal(&h->alg, h->type, buf))
++		return TEE_ERROR_BAD_STATE;
++
++	memcpy(digest, buf, MIN(len, (size_t)sz));
++	memzero_explicit(buf, sizeof(buf));
++
++	return TEE_SUCCESS;
++}
++
++static void wolf_hash_free(struct crypto_hash_ctx *ctx)
++{
++	struct wolf_hash *h = to_hash(ctx);
++
++	wc_HashFree(&h->alg, h->type);
++	free_wipe(h);
++}
++
++static void wolf_hash_copy(struct crypto_hash_ctx *dst_ctx,
++			   struct crypto_hash_ctx *src_ctx)
++{
++	struct wolf_hash *s = to_hash(src_ctx);
++	struct wolf_hash *d = to_hash(dst_ctx);
++	int ret = BAD_FUNC_ARG;
++
++	if (s == d)
++		return;
++
++	assert(s->type == d->type);
++	wc_HashFree(&d->alg, d->type);
++
++	switch (s->type) {
++#ifndef NO_MD5
++	case WC_HASH_TYPE_MD5:
++		ret = wc_Md5Copy(&s->alg.alg.md5, &d->alg.alg.md5);
++		break;
++#endif
++	case WC_HASH_TYPE_SHA:
++		ret = wc_ShaCopy(&s->alg.alg.sha, &d->alg.alg.sha);
++		break;
++	case WC_HASH_TYPE_SHA224:
++		ret = wc_Sha224Copy(&s->alg.alg.sha224, &d->alg.alg.sha224);
++		break;
++	case WC_HASH_TYPE_SHA256:
++		ret = wc_Sha256Copy(&s->alg.alg.sha256, &d->alg.alg.sha256);
++		break;
++	case WC_HASH_TYPE_SHA384:
++		ret = wc_Sha384Copy(&s->alg.alg.sha384, &d->alg.alg.sha384);
++		break;
++	case WC_HASH_TYPE_SHA512:
++		ret = wc_Sha512Copy(&s->alg.alg.sha512, &d->alg.alg.sha512);
++		break;
++	case WC_HASH_TYPE_SHA3_224:
++		ret = wc_Sha3_224_Copy(&s->alg.alg.sha3, &d->alg.alg.sha3);
++		break;
++	case WC_HASH_TYPE_SHA3_256:
++		ret = wc_Sha3_256_Copy(&s->alg.alg.sha3, &d->alg.alg.sha3);
++		break;
++	case WC_HASH_TYPE_SHA3_384:
++		ret = wc_Sha3_384_Copy(&s->alg.alg.sha3, &d->alg.alg.sha3);
++		break;
++	case WC_HASH_TYPE_SHA3_512:
++		ret = wc_Sha3_512_Copy(&s->alg.alg.sha3, &d->alg.alg.sha3);
++		break;
++	default:
++		break;
++	}
++	if (ret)
++		panic();
++}
++
++static const struct crypto_hash_ops wolf_hash_ops = {
++	.init = wolf_hash_init,
++	.update = wolf_hash_update,
++	.final = wolf_hash_final,
++	.free_ctx = wolf_hash_free,
++	.copy_state = wolf_hash_copy,
++};
++
++static TEE_Result __maybe_unused hash_alloc(struct crypto_hash_ctx **ctx,
++			     enum wc_HashType type)
++{
++	struct wolf_hash *h = calloc(1, sizeof(*h));
++
++	if (!h)
++		return TEE_ERROR_OUT_OF_MEMORY;
++	h->ctx.ops = &wolf_hash_ops;
++	h->type = type;
++	if (wc_HashInit(&h->alg, type)) {
++		free(h);
++		return TEE_ERROR_NOT_SUPPORTED;
++	}
++	*ctx = &h->ctx;
++
++	return TEE_SUCCESS;
++}
++
++#define WOLF_HASH(name, type)						\
++	TEE_Result crypto_##name##_alloc_ctx(struct crypto_hash_ctx **ctx) \
++	{								\
++		return hash_alloc(ctx, type);				\
++	}
++
++#if defined(CFG_CRYPTO_MD5)
++WOLF_HASH(md5, WC_HASH_TYPE_MD5)
++#endif
++#if defined(CFG_CRYPTO_SHA1)
++WOLF_HASH(sha1, WC_HASH_TYPE_SHA)
++#endif
++#if defined(CFG_CRYPTO_SHA224)
++WOLF_HASH(sha224, WC_HASH_TYPE_SHA224)
++#endif
++#if defined(CFG_CRYPTO_SHA256)
++WOLF_HASH(sha256, WC_HASH_TYPE_SHA256)
++#endif
++#if defined(CFG_CRYPTO_SHA384)
++WOLF_HASH(sha384, WC_HASH_TYPE_SHA384)
++#endif
++#if defined(CFG_CRYPTO_SHA512)
++WOLF_HASH(sha512, WC_HASH_TYPE_SHA512)
++#endif
++#if defined(CFG_CRYPTO_SHA3_224)
++WOLF_HASH(sha3_224, WC_HASH_TYPE_SHA3_224)
++#endif
++#if defined(CFG_CRYPTO_SHA3_256)
++WOLF_HASH(sha3_256, WC_HASH_TYPE_SHA3_256)
++#endif
++#if defined(CFG_CRYPTO_SHA3_384)
++WOLF_HASH(sha3_384, WC_HASH_TYPE_SHA3_384)
++#endif
++#if defined(CFG_CRYPTO_SHA3_512)
++WOLF_HASH(sha3_512, WC_HASH_TYPE_SHA3_512)
++#endif
++
++TEE_Result hash_sha256_check(const uint8_t *hash, const uint8_t *data,
++			     size_t data_size)
++{
++	uint8_t digest[TEE_SHA256_HASH_SIZE] = { 0 };
++
++	if (data_size > UINT32_MAX || wc_Sha256Hash(data, data_size, digest))
++		return TEE_ERROR_GENERIC;
++	if (consttime_memcmp(digest, hash, sizeof(digest)))
++		return TEE_ERROR_SECURITY;
++
++	return TEE_SUCCESS;
++}
++
++#define SHAKE128_RATE	168
++#define SHAKE256_RATE	136
++
++/* An XOF digest may be extracted in several calls of any length. */
++struct wolf_shake {
++	struct crypto_hash_ctx ctx;
++	size_t rate;
++	bool squeezing;
++	size_t off;
++	uint8_t block[SHAKE128_RATE];
++	wc_Shake shake;
++};
++
++static const struct crypto_hash_ops wolf_shake_ops;
++
++static struct wolf_shake *to_shake(struct crypto_hash_ctx *ctx)
++{
++	assert(ctx && ctx->ops == &wolf_shake_ops);
++
++	return container_of(ctx, struct wolf_shake, ctx);
++}
++
++static TEE_Result wolf_shake_init(struct crypto_hash_ctx *ctx)
++{
++	struct wolf_shake *h = to_shake(ctx);
++	int ret = 0;
++
++	h->squeezing = false;
++	if (h->rate == SHAKE128_RATE)
++		ret = wc_InitShake128(&h->shake, NULL, INVALID_DEVID);
++	else
++		ret = wc_InitShake256(&h->shake, NULL, INVALID_DEVID);
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static TEE_Result wolf_shake_update(struct crypto_hash_ctx *ctx,
++				    const uint8_t *data, size_t len)
++{
++	struct wolf_shake *h = to_shake(ctx);
++	int ret = 0;
++
++	if (!len)
++		return TEE_SUCCESS;
++	if (h->squeezing)
++		return TEE_ERROR_BAD_STATE;
++	while (len && !ret) {
++		size_t n = MIN(len, (size_t)MAX_CHUNK);
++
++		if (h->rate == SHAKE128_RATE)
++			ret = wc_Shake128_Update(&h->shake, data, n);
++		else
++			ret = wc_Shake256_Update(&h->shake, data, n);
++		data += n;
++		len -= n;
++	}
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static TEE_Result wolf_shake_final(struct crypto_hash_ctx *ctx,
++				   uint8_t *digest, size_t len)
++{
++	struct wolf_shake *h = to_shake(ctx);
++	int ret = 0;
++
++	if (!h->squeezing) {
++		if (h->rate == SHAKE128_RATE)
++			ret = wc_Shake128_Absorb(&h->shake, NULL, 0);
++		else
++			ret = wc_Shake256_Absorb(&h->shake, NULL, 0);
++		if (ret)
++			return TEE_ERROR_BAD_STATE;
++		h->squeezing = true;
++		h->off = h->rate;
++	}
++
++	while (len) {
++		size_t n = 0;
++
++		if (h->off == h->rate) {
++			if (h->rate == SHAKE128_RATE)
++				ret = wc_Shake128_SqueezeBlocks(&h->shake,
++								h->block, 1);
++			else
++				ret = wc_Shake256_SqueezeBlocks(&h->shake,
++								h->block, 1);
++			if (ret)
++				return TEE_ERROR_BAD_STATE;
++			h->off = 0;
++		}
++		n = MIN(len, h->rate - h->off);
++		memcpy(digest, h->block + h->off, n);
++		h->off += n;
++		digest += n;
++		len -= n;
++	}
++
++	return TEE_SUCCESS;
++}
++
++static void wolf_shake_free(struct crypto_hash_ctx *ctx)
++{
++	free_wipe(to_shake(ctx));
++}
++
++static void wolf_shake_copy(struct crypto_hash_ctx *dst_ctx,
++			    struct crypto_hash_ctx *src_ctx)
++{
++	*to_shake(dst_ctx) = *to_shake(src_ctx);
++}
++
++static const struct crypto_hash_ops wolf_shake_ops = {
++	.init = wolf_shake_init,
++	.update = wolf_shake_update,
++	.final = wolf_shake_final,
++	.free_ctx = wolf_shake_free,
++	.copy_state = wolf_shake_copy,
++};
++
++static TEE_Result __maybe_unused shake_alloc(struct crypto_hash_ctx **ctx, size_t rate)
++{
++	struct wolf_shake *h = calloc(1, sizeof(*h));
++
++	if (!h)
++		return TEE_ERROR_OUT_OF_MEMORY;
++	h->ctx.ops = &wolf_shake_ops;
++	h->rate = rate;
++	*ctx = &h->ctx;
++
++	return TEE_SUCCESS;
++}
++
++#if defined(CFG_CRYPTO_SHAKE128)
++TEE_Result crypto_shake128_alloc_ctx(struct crypto_hash_ctx **ctx)
++{
++	return shake_alloc(ctx, SHAKE128_RATE);
++}
++#endif
++
++#if defined(CFG_CRYPTO_SHAKE256)
++TEE_Result crypto_shake256_alloc_ctx(struct crypto_hash_ctx **ctx)
++{
++	return shake_alloc(ctx, SHAKE256_RATE);
++}
++#endif
+diff --git a/core/lib/wolfcrypt/init.c b/core/lib/wolfcrypt/init.c
+new file mode 100644
+index 0000000000..e9819ede8f
+--- /dev/null
++++ b/core/lib/wolfcrypt/init.c
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <crypto/crypto.h>
++#include <mempool.h>
++#include <printk.h>
++#include <stdarg.h>
++#include <trace.h>
++
++#include "wolf.h"
++#include <wolfssl/wolfcrypt/sha256.h>
++#include <wolfssl/wolfcrypt/sha3.h>
++#include <wolfssl/wolfcrypt/sha512.h>
++
++#ifdef HAVE_FIPS
++#include <wolfssl/wolfcrypt/fips_test.h>
++
++void fipsEntry(void);
++#endif
++
++/* TA loading, secure storage and zlib use the crypto library's pool. */
++#define POOL_SIZE	(46 * 1024)
++
++/* Without them wolfCrypt would fall back to slower NEON code */
++static bool cpu_has_aes(void)
++{
++#ifdef CFG_WOLFCRYPT_ARM_CE
++	uint64_t isar0 = 0;
++
++	asm volatile ("mrs %0, id_aa64isar0_el1" : "=r" (isar0));
++
++	return ((isar0 >> 4) & 0xf) >= 2;
++#else
++	return true;
++#endif
++}
++
++/* wolfCrypt picks its CPU specific code on first use, do it on one core */
++static int select_cpu_code(void)
++{
++	wc_Sha256 sha256 = { };
++	wc_Sha512 sha512 = { };
++	wc_Sha3 sha3 = { };
++	int ret = 0;
++
++	ret = wc_InitSha256(&sha256);
++	if (!ret)
++		ret = wc_InitSha512(&sha512);
++	if (!ret)
++		ret = wc_InitSha3_256(&sha3, NULL, INVALID_DEVID);
++
++	return ret;
++}
++
++TEE_Result crypto_init(void)
++{
++	static uint8_t pool[POOL_SIZE] __aligned(MEMPOOL_ALIGN);
++	uint32_t simd __maybe_unused = 0;
++	int ret = 0;
++
++	if (!cpu_has_aes()) {
++		EMSG("CPU lacks the AES or PMULL instructions");
++		return TEE_ERROR_NOT_SUPPORTED;
++	}
++
++	mempool_default = mempool_alloc_pool(pool, sizeof(pool), NULL);
++	if (!mempool_default)
++		return TEE_ERROR_OUT_OF_MEMORY;
++
++#ifdef HAVE_FIPS
++	/* The core does not run constructors */
++	simd = wolf_simd_begin();
++	fipsEntry();
++	wolf_simd_end(simd);
++	ret = wolfCrypt_GetStatus_fips();
++	if (ret) {
++		EMSG("FIPS self test: %d, in-core hash %s", ret,
++		     wolfCrypt_GetCoreHash_fips());
++		return TEE_ERROR_GENERIC;
++	}
++#endif
++	ret = wolfCrypt_Init();
++	if (!ret)
++		ret = select_cpu_code();
++	if (ret) {
++		EMSG("wolfCrypt_Init: %d", ret);
++		return TEE_ERROR_GENERIC;
++	}
++
++	ret = wolf_rng_start();
++	if (ret)
++		return ret;
++
++#ifdef HAVE_FIPS
++	/* Run every algorithm test now, before any TA and on one core */
++	simd = wolf_simd_begin();
++	ret = wc_RunAllCast_fips();
++	wolf_simd_end(simd);
++	if (ret) {
++		EMSG("FIPS algorithm tests: %d failed", ret);
++		return TEE_ERROR_GENERIC;
++	}
++	IMSG("wolfCrypt FIPS: self tests passed, version %s",
++	     wolfCrypt_GetVersion_fips());
++#endif
++
++	return TEE_SUCCESS;
++}
++
++#ifdef HAVE_FIPS
++/* The module reports a misplaced integrity hash with printf() */
++int printf(const char *fmt, ...)
++{
++	char buf[128] = { };
++	va_list ap;
++	int n = 0;
++
++	va_start(ap, fmt);
++	n = vsnprintk(buf, sizeof(buf), fmt, ap);
++	va_end(ap);
++	trace_ext_puts(buf);
++
++	return n;
++}
++#endif
+diff --git a/core/lib/wolfcrypt/mac.c b/core/lib/wolfcrypt/mac.c
+new file mode 100644
+index 0000000000..781333d8f4
+--- /dev/null
++++ b/core/lib/wolfcrypt/mac.c
+@@ -0,0 +1,264 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <assert.h>
++#include <compiler.h>
++#include <crypto/crypto.h>
++#include <crypto/crypto_impl.h>
++#include <kernel/panic.h>
++#include <stdlib.h>
++#include <stdlib_ext.h>
++#include <string.h>
++#include <string_ext.h>
++#include <util.h>
++
++#include "wolf.h"
++#include <wolfssl/wolfcrypt/cmac.h>
++#include <wolfssl/wolfcrypt/hmac.h>
++
++struct wolf_hmac {
++	struct crypto_mac_ctx ctx;
++	int type;
++	Hmac hmac;
++};
++
++static const struct crypto_mac_ops wolf_hmac_ops;
++
++static struct wolf_hmac *to_hmac(struct crypto_mac_ctx *ctx)
++{
++	assert(ctx && ctx->ops == &wolf_hmac_ops);
++
++	return container_of(ctx, struct wolf_hmac, ctx);
++}
++
++static TEE_Result wolf_hmac_init(struct crypto_mac_ctx *ctx,
++				 const uint8_t *key, size_t len)
++{
++	struct wolf_hmac *h = to_hmac(ctx);
++
++	wc_HmacFree(&h->hmac);
++	if (wc_HmacInit(&h->hmac, NULL, INVALID_DEVID) ||
++	    wc_HmacSetKey(&h->hmac, h->type, key, len))
++		return TEE_ERROR_BAD_STATE;
++
++	return TEE_SUCCESS;
++}
++
++static TEE_Result wolf_hmac_update(struct crypto_mac_ctx *ctx,
++				   const uint8_t *data, size_t len)
++{
++	int ret = 0;
++
++	while (len && !ret) {
++		size_t n = MIN(len, (size_t)MAX_CHUNK);
++
++		ret = wc_HmacUpdate(&to_hmac(ctx)->hmac, data, n);
++		data += n;
++		len -= n;
++	}
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static TEE_Result wolf_hmac_final(struct crypto_mac_ctx *ctx, uint8_t *digest,
++				  size_t len)
++{
++	struct wolf_hmac *h = to_hmac(ctx);
++	uint8_t buf[WC_MAX_DIGEST_SIZE] = { 0 };
++	int sz = wc_HmacSizeByType(h->type);
++
++	if (!len)
++		return TEE_ERROR_BAD_PARAMETERS;
++	if (sz <= 0 || wc_HmacFinal(&h->hmac, buf))
++		return TEE_ERROR_BAD_STATE;
++
++	memcpy(digest, buf, MIN(len, (size_t)sz));
++	memzero_explicit(buf, sizeof(buf));
++
++	return TEE_SUCCESS;
++}
++
++static void wolf_hmac_free(struct crypto_mac_ctx *ctx)
++{
++	struct wolf_hmac *h = to_hmac(ctx);
++
++	wc_HmacFree(&h->hmac);
++	free_wipe(h);
++}
++
++static void wolf_hmac_copy(struct crypto_mac_ctx *dst_ctx,
++			   struct crypto_mac_ctx *src_ctx)
++{
++	struct wolf_hmac *d = to_hmac(dst_ctx);
++	struct wolf_hmac *s = to_hmac(src_ctx);
++
++	if (s == d)
++		return;
++
++	wc_HmacFree(&d->hmac);
++	if (wc_HmacCopy(&s->hmac, &d->hmac))
++		panic();
++}
++
++static const struct crypto_mac_ops wolf_hmac_ops = {
++	.init = wolf_hmac_init,
++	.update = wolf_hmac_update,
++	.final = wolf_hmac_final,
++	.free_ctx = wolf_hmac_free,
++	.copy_state = wolf_hmac_copy,
++};
++
++static TEE_Result __maybe_unused hmac_alloc(struct crypto_mac_ctx **ctx,
++					    int type)
++{
++	struct wolf_hmac *h = calloc(1, sizeof(*h));
++
++	if (!h)
++		return TEE_ERROR_OUT_OF_MEMORY;
++	h->ctx.ops = &wolf_hmac_ops;
++	h->type = type;
++	*ctx = &h->ctx;
++
++	return TEE_SUCCESS;
++}
++
++#define WOLF_HMAC(name, type)						\
++	TEE_Result							\
++	crypto_hmac_##name##_alloc_ctx(struct crypto_mac_ctx **ctx)	\
++	{								\
++		return hmac_alloc(ctx, type);				\
++	}
++
++#if defined(CFG_CRYPTO_HMAC)
++#if defined(CFG_CRYPTO_MD5)
++WOLF_HMAC(md5, WC_MD5)
++#endif
++#if defined(CFG_CRYPTO_SHA1)
++WOLF_HMAC(sha1, WC_SHA)
++#endif
++#if defined(CFG_CRYPTO_SHA224)
++WOLF_HMAC(sha224, WC_SHA224)
++#endif
++#if defined(CFG_CRYPTO_SHA256)
++WOLF_HMAC(sha256, WC_SHA256)
++#endif
++#if defined(CFG_CRYPTO_SHA384)
++WOLF_HMAC(sha384, WC_SHA384)
++#endif
++#if defined(CFG_CRYPTO_SHA512)
++WOLF_HMAC(sha512, WC_SHA512)
++#endif
++#if defined(CFG_CRYPTO_SHA3_224)
++WOLF_HMAC(sha3_224, WC_SHA3_224)
++#endif
++#if defined(CFG_CRYPTO_SHA3_256)
++WOLF_HMAC(sha3_256, WC_SHA3_256)
++#endif
++#if defined(CFG_CRYPTO_SHA3_384)
++WOLF_HMAC(sha3_384, WC_SHA3_384)
++#endif
++#if defined(CFG_CRYPTO_SHA3_512)
++WOLF_HMAC(sha3_512, WC_SHA3_512)
++#endif
++#endif /* CFG_CRYPTO_HMAC */
++
++#if defined(CFG_CRYPTO_CMAC)
++struct wolf_cmac {
++	struct crypto_mac_ctx ctx;
++	Cmac cmac;
++};
++
++static const struct crypto_mac_ops wolf_cmac_ops;
++
++static struct wolf_cmac *to_cmac(struct crypto_mac_ctx *ctx)
++{
++	assert(ctx && ctx->ops == &wolf_cmac_ops);
++
++	return container_of(ctx, struct wolf_cmac, ctx);
++}
++
++static TEE_Result wolf_cmac_init(struct crypto_mac_ctx *ctx,
++				 const uint8_t *key, size_t len)
++{
++	struct wolf_cmac *c = to_cmac(ctx);
++	uint32_t simd = wolf_simd_begin();
++	int ret = wc_InitCmac(&c->cmac, key, len, WC_CMAC_AES, NULL);
++
++	wolf_simd_end(simd);
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static TEE_Result wolf_cmac_update(struct crypto_mac_ctx *ctx,
++				   const uint8_t *data, size_t len)
++{
++	struct wolf_cmac *c = to_cmac(ctx);
++	uint32_t simd = 0;
++	int ret = 0;
++
++	while (len && !ret) {
++		size_t n = MIN(len, (size_t)SIMD_CHUNK);
++
++		simd = wolf_simd_begin();
++		ret = wc_CmacUpdate(&c->cmac, data, n);
++		wolf_simd_end(simd);
++		data += n;
++		len -= n;
++	}
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static TEE_Result wolf_cmac_final(struct crypto_mac_ctx *ctx, uint8_t *digest,
++				  size_t len)
++{
++	uint8_t buf[WC_CMAC_TAG_MAX_SZ] = { 0 };
++	struct wolf_cmac *c = to_cmac(ctx);
++	word32 sz = sizeof(buf);
++	uint32_t simd = 0;
++	int ret = 0;
++
++	simd = wolf_simd_begin();
++	ret = wc_CmacFinal(&c->cmac, buf, &sz);
++	wolf_simd_end(simd);
++	if (!ret)
++		memcpy(digest, buf, MIN(len, sizeof(buf)));
++	memzero_explicit(buf, sizeof(buf));
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
++
++static void wolf_cmac_free(struct crypto_mac_ctx *ctx)
++{
++	free_wipe(to_cmac(ctx));
++}
++
++static void wolf_cmac_copy(struct crypto_mac_ctx *dst_ctx,
++			   struct crypto_mac_ctx *src_ctx)
++{
++	to_cmac(dst_ctx)->cmac = to_cmac(src_ctx)->cmac;
++}
++
++static const struct crypto_mac_ops wolf_cmac_ops = {
++	.init = wolf_cmac_init,
++	.update = wolf_cmac_update,
++	.final = wolf_cmac_final,
++	.free_ctx = wolf_cmac_free,
++	.copy_state = wolf_cmac_copy,
++};
++
++TEE_Result crypto_aes_cmac_alloc_ctx(struct crypto_mac_ctx **ctx)
++{
++	struct wolf_cmac *c = calloc(1, sizeof(*c));
++
++	if (!c)
++		return TEE_ERROR_OUT_OF_MEMORY;
++	c->ctx.ops = &wolf_cmac_ops;
++	*ctx = &c->ctx;
++
++	return TEE_SUCCESS;
++}
++
++TEE_Result crypto_des3_cmac_alloc_ctx(struct crypto_mac_ctx **ctx __unused)
++{
++	return TEE_ERROR_NOT_IMPLEMENTED;
++}
++#endif /* CFG_CRYPTO_CMAC */
+diff --git a/core/lib/wolfcrypt/rng.c b/core/lib/wolfcrypt/rng.c
+new file mode 100644
+index 0000000000..fdd93673f7
+--- /dev/null
++++ b/core/lib/wolfcrypt/rng.c
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <crypto/crypto.h>
++#include <kernel/mutex.h>
++#include <kernel/panic.h>
++#include <kernel/thread.h>
++#include <rng_support.h>
++#include <trace.h>
++#include <util.h>
++
++#include "wolf.h"
++
++static WC_RNG rng;
++static bool rng_ready;
++static struct mutex rng_mutex = MUTEX_INITIALIZER;
++
++int wolf_seed(unsigned char *seed, unsigned int sz)
++{
++	return hw_get_random_bytes(seed, sz) ? RNG_FAILURE_E : 0;
++}
++
++static int seed_cb(OS_Seed *os __unused, byte *seed, word32 sz)
++{
++	return wolf_seed(seed, sz);
++}
++
++WC_RNG *wolf_rng_get(void)
++{
++	mutex_lock(&rng_mutex);
++	return &rng;
++}
++
++void wolf_rng_put(void)
++{
++	mutex_unlock(&rng_mutex);
++}
++
++TEE_Result wolf_rng_start(void)
++{
++	int ret = wc_SetSeed_Cb(seed_cb);
++
++	if (!ret)
++		ret = wc_InitRng(&rng);
++	if (ret) {
++		EMSG("DRBG start: %d", ret);
++		return TEE_ERROR_GENERIC;
++	}
++	rng_ready = true;
++
++	return TEE_SUCCESS;
++}
++
++TEE_Result crypto_rng_init(const void *data __unused, size_t dlen __unused)
++{
++	return TEE_SUCCESS;
++}
++
++void crypto_rng_add_event(enum crypto_rng_src sid __unused,
++			  unsigned int *pnum __unused,
++			  const void *data __unused, size_t dlen __unused)
++{
++}
++
++TEE_Result crypto_rng_read(void *buf, size_t blen)
++{
++	uint8_t *p = buf;
++	int ret = 0;
++
++	if (!buf)
++		return TEE_ERROR_BAD_PARAMETERS;
++
++	/* Stack canaries are drawn where a mutex cannot be taken. */
++	if (!rng_ready || thread_get_id_may_fail() == THREAD_ID_INVALID)
++		return hw_get_random_bytes(buf, blen);
++
++	wolf_rng_get();
++	while (blen && !ret) {
++		size_t n = MIN(blen, (size_t)RNG_MAX_BLOCK_LEN);
++
++		ret = wc_RNG_GenerateBlock(&rng, p, n);
++		p += n;
++		blen -= n;
++	}
++	wolf_rng_put();
++
++	return ret ? TEE_ERROR_BAD_STATE : TEE_SUCCESS;
++}
+diff --git a/core/lib/wolfcrypt/rsa.c b/core/lib/wolfcrypt/rsa.c
+new file mode 100644
+index 0000000000..c4a32b3b9e
+--- /dev/null
++++ b/core/lib/wolfcrypt/rsa.c
+@@ -0,0 +1,740 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <assert.h>
++#include <compiler.h>
++#include <crypto/crypto.h>
++#include <crypto/crypto_impl.h>
++#include <fault_mitigation.h>
++#include <io.h>
++#include <stdlib.h>
++#include <stdlib_ext.h>
++#include <string.h>
++#include <string_ext.h>
++#include <tee/tee_cryp_utl.h>
++#include <trace.h>
++#include <utee_defines.h>
++#include <util.h>
++
++#include "wolf.h"
++#include <wolfssl/wolfcrypt/asn.h>
++#include <wolfssl/wolfcrypt/rsa.h>
++
++#define MAX_MOD		(CFG_CORE_BIGNUM_MAX_BITS / 8)
++#define PSS_PAD_LEN	8
++
++/* @algo is a digest algorithm, TEE_ALG_SHA256 and so on */
++enum wc_HashType wolf_hash_type(uint32_t algo)
++{
++	switch (TEE_ALG_GET_MAIN_ALG(algo)) {
++	case TEE_MAIN_ALGO_MD5:
++		return WC_HASH_TYPE_MD5;
++	case TEE_MAIN_ALGO_SHA1:
++		return WC_HASH_TYPE_SHA;
++	case TEE_MAIN_ALGO_SHA224:
++		return WC_HASH_TYPE_SHA224;
++	case TEE_MAIN_ALGO_SHA256:
++		return WC_HASH_TYPE_SHA256;
++	case TEE_MAIN_ALGO_SHA384:
++		return WC_HASH_TYPE_SHA384;
++	case TEE_MAIN_ALGO_SHA512:
++		return WC_HASH_TYPE_SHA512;
++	case TEE_MAIN_ALGO_SHA3_224:
++		return WC_HASH_TYPE_SHA3_224;
++	case TEE_MAIN_ALGO_SHA3_256:
++		return WC_HASH_TYPE_SHA3_256;
++	case TEE_MAIN_ALGO_SHA3_384:
++		return WC_HASH_TYPE_SHA3_384;
++	case TEE_MAIN_ALGO_SHA3_512:
++		return WC_HASH_TYPE_SHA3_512;
++	default:
++		return WC_HASH_TYPE_NONE;
++	}
++}
++
++int wolf_mgf(enum wc_HashType type)
++{
++	switch (type) {
++	case WC_HASH_TYPE_SHA:
++		return WC_MGF1SHA1;
++	case WC_HASH_TYPE_SHA224:
++		return WC_MGF1SHA224;
++	case WC_HASH_TYPE_SHA256:
++		return WC_MGF1SHA256;
++	case WC_HASH_TYPE_SHA384:
++		return WC_MGF1SHA384;
++	case WC_HASH_TYPE_SHA512:
++		return WC_MGF1SHA512;
++	case WC_HASH_TYPE_SHA3_224:
++		return WC_MGF1SHA3_224;
++	case WC_HASH_TYPE_SHA3_256:
++		return WC_MGF1SHA3_256;
++	case WC_HASH_TYPE_SHA3_384:
++		return WC_MGF1SHA3_384;
++	case WC_HASH_TYPE_SHA3_512:
++		return WC_MGF1SHA3_512;
++	default:
++		return WC_MGF1NONE;
++	}
++}
++
++static bool is_pss(uint32_t algo)
++{
++	return TEE_ALG_GET_CHAIN_MODE(algo) == TEE_CHAIN_MODE_PKCS1_PSS_MGF1;
++}
++
++static void rsa_free(RsaKey *rsa)
++{
++	if (rsa) {
++		wc_FreeRsaKey(rsa);
++		free_wipe(rsa);
++	}
++}
++
++static RsaKey *rsa_new(void)
++{
++	RsaKey *rsa = calloc(1, sizeof(*rsa));
++
++	if (rsa && wc_InitRsaKey_ex(rsa, NULL, INVALID_DEVID)) {
++		free(rsa);
++		rsa = NULL;
++	}
++
++	return rsa;
++}
++
++static TEE_Result bn_to_mp(const struct bignum *bn, mp_int *mp, uint8_t *buf)
++{
++	size_t len = crypto_bignum_num_bytes((struct bignum *)bn);
++
++	crypto_bignum_bn2bin(bn, buf);
++
++	return mp_read_unsigned_bin(mp, buf, len) ? TEE_ERROR_BAD_PARAMETERS :
++						    TEE_SUCCESS;
++}
++
++static TEE_Result load_public(struct rsa_public_key *key, RsaKey **out)
++{
++	size_t nlen = crypto_bignum_num_bytes(key->n);
++	size_t elen = crypto_bignum_num_bytes(key->e);
++	TEE_Result res = TEE_ERROR_OUT_OF_MEMORY;
++	RsaKey *rsa = rsa_new();
++	uint8_t *buf = malloc(nlen + elen + 1);
++	int ret = 0;
++
++	if (!rsa || !buf)
++		goto out;
++	crypto_bignum_bn2bin(key->n, buf);
++	crypto_bignum_bn2bin(key->e, buf + nlen);
++	ret = wc_RsaPublicKeyDecodeRaw(buf, nlen, buf + nlen, elen, rsa);
++	res = ret ? TEE_ERROR_BAD_PARAMETERS : TEE_SUCCESS;
++out:
++	free(buf);
++	if (res) {
++		rsa_free(rsa);
++		rsa = NULL;
++	}
++	*out = rsa;
++
++	return res;
++}
++
++static TEE_Result load_private(struct rsa_keypair *key, WC_RNG *rng,
++			       RsaKey **out)
++{
++	RsaKey *rsa = rsa_new();
++	uint8_t *buf = malloc(MAX_MOD);
++	TEE_Result res = TEE_ERROR_OUT_OF_MEMORY;
++
++	if (!rsa || !buf)
++		goto out;
++
++	res = bn_to_mp(key->n, &rsa->n, buf);
++	if (!res)
++		res = bn_to_mp(key->e, &rsa->e, buf);
++	if (!res)
++		res = bn_to_mp(key->d, &rsa->d, buf);
++	/* wolfCrypt computes with d alone when the CRT values are zero */
++	if (!res && key->p && crypto_bignum_num_bytes(key->p)) {
++		res = bn_to_mp(key->p, &rsa->p, buf);
++		if (!res)
++			res = bn_to_mp(key->q, &rsa->q, buf);
++		if (!res)
++			res = bn_to_mp(key->dp, &rsa->dP, buf);
++		if (!res)
++			res = bn_to_mp(key->dq, &rsa->dQ, buf);
++		if (!res)
++			res = bn_to_mp(key->qp, &rsa->u, buf);
++	}
++	rsa->type = RSA_PRIVATE;
++	if (!res && wc_RsaSetRNG(rsa, rng))
++		res = TEE_ERROR_BAD_STATE;
++out:
++	free_wipe(buf);
++	if (res) {
++		rsa_free(rsa);
++		rsa = NULL;
++	}
++	*out = rsa;
++
++	return res;
++}
++
++TEE_Result crypto_acipher_alloc_rsa_keypair(struct rsa_keypair *s,
++					    size_t key_size_bits)
++__weak __alias("sw_crypto_acipher_alloc_rsa_keypair");
++
++TEE_Result sw_crypto_acipher_alloc_rsa_keypair(struct rsa_keypair *s,
++					       size_t key_size_bits)
++{
++	struct bignum **bn[] = { &s->e, &s->d, &s->n, &s->p, &s->q, &s->qp,
++				 &s->dp, &s->dq };
++	size_t n = 0;
++
++	memset(s, 0, sizeof(*s));
++	for (n = 0; n < ARRAY_SIZE(bn); n++) {
++		*bn[n] = crypto_bignum_allocate(key_size_bits);
++		if (!*bn[n]) {
++			sw_crypto_acipher_free_rsa_keypair(s);
++			return TEE_ERROR_OUT_OF_MEMORY;
++		}
++	}
++
++	return TEE_SUCCESS;
++}
++
++TEE_Result crypto_acipher_alloc_rsa_public_key(struct rsa_public_key *s,
++					       size_t key_size_bits)
++__weak __alias("sw_crypto_acipher_alloc_rsa_public_key");
++
++TEE_Result sw_crypto_acipher_alloc_rsa_public_key(struct rsa_public_key *s,
++						  size_t key_size_bits)
++{
++	memset(s, 0, sizeof(*s));
++	s->e = crypto_bignum_allocate(key_size_bits);
++	s->n = crypto_bignum_allocate(key_size_bits);
++	if (!s->e || !s->n) {
++		sw_crypto_acipher_free_rsa_public_key(s);
++		return TEE_ERROR_OUT_OF_MEMORY;
++	}
++
++	return TEE_SUCCESS;
++}
++
++void crypto_acipher_free_rsa_public_key(struct rsa_public_key *s)
++__weak __alias("sw_crypto_acipher_free_rsa_public_key");
++
++void sw_crypto_acipher_free_rsa_public_key(struct rsa_public_key *s)
++{
++	if (!s)
++		return;
++	crypto_bignum_free(&s->n);
++	crypto_bignum_free(&s->e);
++}
++
++void crypto_acipher_free_rsa_keypair(struct rsa_keypair *s)
++__weak __alias("sw_crypto_acipher_free_rsa_keypair");
++
++void sw_crypto_acipher_free_rsa_keypair(struct rsa_keypair *s)
++{
++	if (!s)
++		return;
++	crypto_bignum_free(&s->e);
++	crypto_bignum_free(&s->d);
++	crypto_bignum_free(&s->n);
++	crypto_bignum_free(&s->p);
++	crypto_bignum_free(&s->q);
++	crypto_bignum_free(&s->qp);
++	crypto_bignum_free(&s->dp);
++	crypto_bignum_free(&s->dq);
++}
++
++static TEE_Result mp_to_bn(mp_int *mp, struct bignum *bn, uint8_t *buf)
++{
++	int len = mp_unsigned_bin_size(mp);
++
++	if (len < 0 || len > MAX_MOD || mp_to_unsigned_bin(mp, buf))
++		return TEE_ERROR_BAD_STATE;
++
++	return crypto_bignum_bin2bn(buf, len, bn);
++}
++
++TEE_Result crypto_acipher_gen_rsa_key(struct rsa_keypair *key, size_t key_size)
++__weak __alias("sw_crypto_acipher_gen_rsa_key");
++
++TEE_Result sw_crypto_acipher_gen_rsa_key(struct rsa_keypair *key,
++					 size_t key_size)
++{
++	TEE_Result res = TEE_ERROR_OUT_OF_MEMORY;
++	uint8_t e_buf[sizeof(uint32_t)] = { 0 };
++	uint8_t *buf = malloc(MAX_MOD);
++	RsaKey *rsa = rsa_new();
++	int ret = 0;
++
++	if (!rsa || !buf)
++		goto out;
++	if (!wolf_bn2bin_pad(key->e, e_buf, sizeof(e_buf))) {
++		res = TEE_ERROR_NOT_SUPPORTED;
++		goto out;
++	}
++
++	ret = wc_MakeRsaKey(rsa, key_size, get_be32(e_buf), wolf_rng_get());
++	wolf_rng_put();
++	if (ret) {
++		DMSG("wc_MakeRsaKey(%zu): %d", key_size, ret);
++		res = TEE_ERROR_BAD_PARAMETERS;
++		goto out;
++	}
++
++	res = mp_to_bn(&rsa->e, key->e, buf);
++	if (!res)
++		res = mp_to_bn(&rsa->d, key->d, buf);
++	if (!res)
++		res = mp_to_bn(&rsa->n, key->n, buf);
++	if (!res)
++		res = mp_to_bn(&rsa->p, key->p, buf);
++	if (!res)
++		res = mp_to_bn(&rsa->q, key->q, buf);
++	if (!res)
++		res = mp_to_bn(&rsa->u, key->qp, buf);
++	if (!res)
++		res = mp_to_bn(&rsa->dP, key->dp, buf);
++	if (!res)
++		res = mp_to_bn(&rsa->dQ, key->dq, buf);
++out:
++	free_wipe(buf);
++	rsa_free(rsa);
++
++	return res;
++}
++
++static TEE_Result rsa_nopad(RsaKey *rsa, int type, WC_RNG *rng,
++			    const uint8_t *src, size_t src_len, uint8_t *dst,
++			    size_t *dst_len)
++{
++	size_t mod = wc_RsaEncryptSize(rsa);
++	TEE_Result res = TEE_SUCCESS;
++	uint8_t *in = NULL;
++	uint8_t *out = NULL;
++	word32 sz = mod;
++	size_t off = 0;
++	int ret = 0;
++
++	if (src_len > mod)
++		return TEE_ERROR_BAD_PARAMETERS;
++	in = calloc(1, mod);
++	out = calloc(1, mod);
++	if (!in || !out) {
++		res = TEE_ERROR_OUT_OF_MEMORY;
++		goto out;
++	}
++	memcpy(in + mod - src_len, src, src_len);
++
++	ret = wc_RsaDirect(in, mod, out, &sz, rsa, type, rng);
++	if (ret < 0) {
++		DMSG("wc_RsaDirect: %d", ret);
++		res = TEE_ERROR_BAD_PARAMETERS;
++		goto out;
++	}
++
++	/* Remove leading zeros, leaving one if the result is zero */
++	while (off < mod - 1 && !out[off])
++		off++;
++	if (*dst_len < mod - off)
++		res = TEE_ERROR_SHORT_BUFFER;
++	else
++		memcpy(dst, out + off, mod - off);
++	*dst_len = mod - off;
++out:
++	free_wipe(in);
++	free_wipe(out);
++
++	return res;
++}
++
++TEE_Result crypto_acipher_rsanopad_encrypt(struct rsa_public_key *key,
++					   const uint8_t *src, size_t src_len,
++					   uint8_t *dst, size_t *dst_len)
++__weak __alias("sw_crypto_acipher_rsanopad_encrypt");
++
++TEE_Result sw_crypto_acipher_rsanopad_encrypt(struct rsa_public_key *key,
++					      const uint8_t *src,
++					      size_t src_len, uint8_t *dst,
++					      size_t *dst_len)
++{
++	RsaKey *rsa = NULL;
++	TEE_Result res = load_public(key, &rsa);
++
++	if (res)
++		return res;
++	res = rsa_nopad(rsa, RSA_PUBLIC_ENCRYPT, wolf_rng_get(), src, src_len,
++			dst, dst_len);
++	wolf_rng_put();
++	rsa_free(rsa);
++
++	return res;
++}
++
++TEE_Result crypto_acipher_rsanopad_decrypt(struct rsa_keypair *key,
++					   const uint8_t *src, size_t src_len,
++					   uint8_t *dst, size_t *dst_len)
++__weak __alias("sw_crypto_acipher_rsanopad_decrypt");
++
++TEE_Result sw_crypto_acipher_rsanopad_decrypt(struct rsa_keypair *key,
++					      const uint8_t *src,
++					      size_t src_len, uint8_t *dst,
++					      size_t *dst_len)
++{
++	WC_RNG *rng = wolf_rng_get();
++	RsaKey *rsa = NULL;
++	TEE_Result res = load_private(key, rng, &rsa);
++
++	if (!res)
++		res = rsa_nopad(rsa, RSA_PRIVATE_DECRYPT, rng, src, src_len,
++				dst, dst_len);
++	rsa_free(rsa);
++	wolf_rng_put();
++
++	return res;
++}
++
++static TEE_Result oaep_params(uint32_t algo, uint32_t mgf_algo, int *pad,
++			      enum wc_HashType *hash, int *mgf)
++{
++	if (algo == TEE_ALG_RSAES_PKCS1_V1_5) {
++		*pad = WC_RSA_PKCSV15_PAD;
++		*hash = WC_HASH_TYPE_NONE;
++		*mgf = WC_MGF1NONE;
++		return TEE_SUCCESS;
++	}
++
++	*pad = WC_RSA_OAEP_PAD;
++	*hash = wolf_hash_type(TEE_INTERNAL_HASH_TO_ALGO(algo));
++	*mgf = wolf_mgf(wolf_hash_type(mgf_algo));
++	if (*hash == WC_HASH_TYPE_NONE || *mgf == WC_MGF1NONE)
++		return TEE_ERROR_NOT_SUPPORTED;
++
++	return TEE_SUCCESS;
++}
++
++TEE_Result crypto_acipher_rsaes_decrypt(uint32_t algo, struct rsa_keypair *key,
++					const uint8_t *label, size_t label_len,
++					uint32_t mgf_algo, const uint8_t *src,
++					size_t src_len, uint8_t *dst,
++					size_t *dst_len)
++__weak __alias("sw_crypto_acipher_rsaes_decrypt");
++
++TEE_Result sw_crypto_acipher_rsaes_decrypt(uint32_t algo,
++					   struct rsa_keypair *key,
++					   const uint8_t *label,
++					   size_t label_len, uint32_t mgf_algo,
++					   const uint8_t *src, size_t src_len,
++					   uint8_t *dst, size_t *dst_len)
++{
++	enum wc_HashType hash = WC_HASH_TYPE_NONE;
++	TEE_Result res = TEE_SUCCESS;
++	WC_RNG *rng = NULL;
++	RsaKey *rsa = NULL;
++	uint8_t *buf = NULL;
++	int pad = 0;
++	int mgf = 0;
++	int ret = 0;
++
++	res = oaep_params(algo, mgf_algo, &pad, &hash, &mgf);
++	if (res)
++		return res;
++
++	rng = wolf_rng_get();
++	res = load_private(key, rng, &rsa);
++	if (res)
++		goto out;
++	buf = malloc(MAX_MOD);
++	if (!buf) {
++		res = TEE_ERROR_OUT_OF_MEMORY;
++		goto out;
++	}
++	ret = wc_RsaPrivateDecrypt_ex(src, src_len, buf, MAX_MOD, rsa, pad,
++				      hash, mgf, (byte *)label, label_len);
++	if (ret < 0) {
++		DMSG("wc_RsaPrivateDecrypt_ex: %d", ret);
++		res = TEE_ERROR_BAD_PARAMETERS;
++		goto out;
++	}
++	if (*dst_len < (size_t)ret)
++		res = TEE_ERROR_SHORT_BUFFER;
++	else
++		memcpy(dst, buf, ret);
++	*dst_len = ret;
++out:
++	free_wipe(buf);
++	rsa_free(rsa);
++	wolf_rng_put();
++
++	return res;
++}
++
++TEE_Result crypto_acipher_rsaes_encrypt(uint32_t algo,
++					struct rsa_public_key *key,
++					const uint8_t *label, size_t label_len,
++					uint32_t mgf_algo, const uint8_t *src,
++					size_t src_len, uint8_t *dst,
++					size_t *dst_len)
++__weak __alias("sw_crypto_acipher_rsaes_encrypt");
++
++TEE_Result sw_crypto_acipher_rsaes_encrypt(uint32_t algo,
++					   struct rsa_public_key *key,
++					   const uint8_t *label,
++					   size_t label_len, uint32_t mgf_algo,
++					   const uint8_t *src, size_t src_len,
++					   uint8_t *dst, size_t *dst_len)
++{
++	enum wc_HashType hash = WC_HASH_TYPE_NONE;
++	size_t mod = crypto_bignum_num_bytes(key->n);
++	TEE_Result res = TEE_SUCCESS;
++	RsaKey *rsa = NULL;
++	int pad = 0;
++	int mgf = 0;
++	int ret = 0;
++
++	res = oaep_params(algo, mgf_algo, &pad, &hash, &mgf);
++	if (res)
++		return res;
++	if (*dst_len < mod) {
++		*dst_len = mod;
++		return TEE_ERROR_SHORT_BUFFER;
++	}
++	*dst_len = mod;
++
++	res = load_public(key, &rsa);
++	if (res)
++		return res;
++	ret = wc_RsaPublicEncrypt_ex(src, src_len, dst, mod, rsa,
++				     wolf_rng_get(), pad, hash, mgf,
++				     (byte *)label, label_len);
++	wolf_rng_put();
++	rsa_free(rsa);
++	if (ret < 0) {
++		DMSG("wc_RsaPublicEncrypt_ex: %d", ret);
++		return TEE_ERROR_BAD_PARAMETERS;
++	}
++
++	return TEE_SUCCESS;
++}
++
++/* What PKCS#1 v1.5 signs: a DigestInfo, or the message itself for NA1. */
++static TEE_Result v15_payload(uint32_t algo, const uint8_t *msg,
++			      size_t msg_len, uint8_t *buf, size_t *len)
++{
++	int oid = 0;
++
++	if (algo == TEE_ALG_RSASSA_PKCS1_V1_5) {
++		if (msg_len > *len)
++			return TEE_ERROR_BAD_PARAMETERS;
++		memcpy(buf, msg, msg_len);
++		*len = msg_len;
++		return TEE_SUCCESS;
++	}
++
++	oid = wc_HashGetOID(wolf_hash_type(TEE_DIGEST_HASH_TO_ALGO(algo)));
++	if (oid <= 0)
++		return TEE_ERROR_NOT_SUPPORTED;
++	*len = wc_EncodeSignature(buf, msg, msg_len, oid);
++
++	return *len ? TEE_SUCCESS : TEE_ERROR_BAD_STATE;
++}
++
++static TEE_Result check_digest_len(uint32_t algo, size_t msg_len)
++{
++	size_t hash_size = 0;
++	TEE_Result res = TEE_SUCCESS;
++
++	if (algo == TEE_ALG_RSASSA_PKCS1_V1_5)
++		return TEE_SUCCESS;
++	res = tee_alg_get_digest_size(TEE_DIGEST_HASH_TO_ALGO(algo),
++				      &hash_size);
++	if (!res && msg_len != hash_size)
++		res = TEE_ERROR_BAD_PARAMETERS;
++
++	return res;
++}
++
++TEE_Result crypto_acipher_rsassa_sign(uint32_t algo, struct rsa_keypair *key,
++				      int salt_len, const uint8_t *msg,
++				      size_t msg_len, uint8_t *sig,
++				      size_t *sig_len)
++__weak __alias("sw_crypto_acipher_rsassa_sign");
++
++TEE_Result sw_crypto_acipher_rsassa_sign(uint32_t algo,
++					 struct rsa_keypair *key, int salt_len,
++					 const uint8_t *msg, size_t msg_len,
++					 uint8_t *sig, size_t *sig_len)
++{
++	size_t mod = crypto_bignum_num_bytes(key->n);
++	enum wc_HashType hash = WC_HASH_TYPE_NONE;
++	TEE_Result res = TEE_SUCCESS;
++	WC_RNG *rng = NULL;
++	RsaKey *rsa = NULL;
++	uint8_t *buf = NULL;
++	size_t len = MAX_MOD;
++	int ret = 0;
++
++	res = check_digest_len(algo, msg_len);
++	if (res)
++		return res;
++	if (*sig_len < mod) {
++		*sig_len = mod;
++		return TEE_ERROR_SHORT_BUFFER;
++	}
++	*sig_len = mod;
++
++	rng = wolf_rng_get();
++	res = load_private(key, rng, &rsa);
++	if (res)
++		goto out;
++
++	if (is_pss(algo)) {
++		hash = wolf_hash_type(TEE_DIGEST_HASH_TO_ALGO(algo));
++		if (wolf_mgf(hash) == WC_MGF1NONE) {
++			res = TEE_ERROR_NOT_SUPPORTED;
++			goto out;
++		}
++		ret = wc_RsaPSS_Sign_ex(msg, msg_len, sig, mod, hash,
++					wolf_mgf(hash), salt_len, rsa, rng);
++	} else {
++		buf = malloc(MAX_MOD);
++		if (!buf) {
++			res = TEE_ERROR_OUT_OF_MEMORY;
++			goto out;
++		}
++		res = v15_payload(algo, msg, msg_len, buf, &len);
++		if (res)
++			goto out;
++		ret = wc_RsaSSL_Sign(buf, len, sig, mod, rsa, rng);
++	}
++	if (ret < 0) {
++		DMSG("RSA sign: %d", ret);
++		res = TEE_ERROR_BAD_PARAMETERS;
++	}
++out:
++	free(buf);
++	rsa_free(rsa);
++	wolf_rng_put();
++
++	return res;
++}
++
++/*
++ * Zero only for a valid signature. The final comparison is recorded in @ftmn.
++ * @exp is a scratch buffer of MAX_MOD bytes.
++ */
++static int __noinline rsa_verify(struct ftmn *ftmn, uint32_t algo, RsaKey *rsa,
++				 int salt_len, const uint8_t *msg,
++				 size_t msg_len, uint8_t *sig, size_t sig_len,
++				 uint8_t *exp)
++{
++	enum wc_HashType hash = wolf_hash_type(TEE_DIGEST_HASH_TO_ALGO(algo));
++	size_t len = MAX_MOD;
++	byte *out = NULL;
++	int ret = 0;
++
++	if (is_pss(algo)) {
++		ret = wc_RsaPSS_VerifyInline_ex(sig, sig_len, &out, hash,
++						wolf_mgf(hash), salt_len, rsa);
++		len = ret;
++		if (ret > 0)
++			ret = wc_RsaPSS_CheckPadding_ex(msg, msg_len, out, ret,
++							hash, salt_len,
++							mp_count_bits(&rsa->n));
++		else
++			ret = -1;
++		if (ret) {
++			DMSG("PSS verify: %d", ret);
++			return ret;
++		}
++
++		/* out = salt || H, with H = hash(8 zero bytes || msg || salt) */
++		if (len < msg_len)
++			return -1;
++		salt_len = len - msg_len;
++		len += PSS_PAD_LEN;
++		if (len > MAX_MOD)
++			return -1;
++		memset(exp, 0, PSS_PAD_LEN);
++		memcpy(exp + PSS_PAD_LEN, msg, msg_len);
++		memcpy(exp + PSS_PAD_LEN + msg_len, out, salt_len);
++		if (wc_Hash(hash, exp, len, exp, msg_len))
++			return -1;
++
++		return ftmn_set_check_res_memcmp(ftmn, FTMN_INCR0,
++						 consttime_memcmp, exp,
++						 out + salt_len, msg_len);
++	}
++
++	if (v15_payload(algo, msg, msg_len, exp, &len))
++		return -1;
++	ret = wc_RsaSSL_VerifyInline(sig, sig_len, &out, rsa);
++	if (ret < 0 || (size_t)ret != len)
++		return -1;
++
++	return ftmn_set_check_res_memcmp(ftmn, FTMN_INCR0, consttime_memcmp,
++					 out, exp, len);
++}
++
++TEE_Result crypto_acipher_rsassa_verify(uint32_t algo,
++					struct rsa_public_key *key,
++					int salt_len, const uint8_t *msg,
++					size_t msg_len, const uint8_t *sig,
++					size_t sig_len)
++__weak __alias("sw_crypto_acipher_rsassa_verify");
++
++TEE_Result sw_crypto_acipher_rsassa_verify(uint32_t algo,
++					   struct rsa_public_key *key,
++					   int salt_len, const uint8_t *msg,
++					   size_t msg_len, const uint8_t *sig,
++					   size_t sig_len)
++{
++	size_t mod = crypto_bignum_num_bytes(key->n);
++	TEE_Result res = TEE_SUCCESS;
++	struct ftmn ftmn = { };
++	RsaKey *rsa = NULL;
++	uint8_t *buf = NULL;
++
++	/* The caller expects crypto_acipher_rsassa_verify() */
++	FTMN_CALLEE_SWAP_HASH(FTMN_FUNC_HASH("crypto_acipher_rsassa_verify"));
++
++	res = check_digest_len(algo, msg_len);
++	if (res)
++		goto err;
++	if (sig_len != mod || mod > MAX_MOD) {
++		res = TEE_ERROR_SIGNATURE_INVALID;
++		goto err;
++	}
++	if (is_pss(algo) &&
++	    wolf_mgf(wolf_hash_type(TEE_DIGEST_HASH_TO_ALGO(algo))) ==
++	    WC_MGF1NONE) {
++		res = TEE_ERROR_NOT_SUPPORTED;
++		goto err;
++	}
++	buf = malloc(mod + MAX_MOD);
++	if (!buf) {
++		res = TEE_ERROR_OUT_OF_MEMORY;
++		goto err;
++	}
++	memcpy(buf, sig, sig_len);
++	res = load_public(key, &rsa);
++	if (res)
++		goto err;
++
++	if (rsa_verify(&ftmn, algo, rsa, salt_len, msg, msg_len, buf, sig_len,
++		       buf + mod)) {
++		res = TEE_ERROR_SIGNATURE_INVALID;
++		goto err;
++	}
++	FTMN_CALLEE_DONE_CHECK(&ftmn, FTMN_INCR0, FTMN_STEP_COUNT(1), res);
++	goto out;
++err:
++	FTMN_CALLEE_DONE_NOT_ZERO(res);
++out:
++	free(buf);
++	rsa_free(rsa);
++
++	return res;
++}
+diff --git a/core/lib/wolfcrypt/seed_rndr.c b/core/lib/wolfcrypt/seed_rndr.c
+new file mode 100644
+index 0000000000..ea3413f65c
+--- /dev/null
++++ b/core/lib/wolfcrypt/seed_rndr.c
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <arm.h>
++#include <crypto/crypto.h>
++#include <rng_support.h>
++#include <string.h>
++#include <string_ext.h>
++#include <util.h>
++
++#define RNDR_RETRIES	100
++
++static bool rndr64(uint64_t *v)
++{
++	unsigned int n = 0;
++	uint64_t ok = 0;
++
++	for (n = 0; n < RNDR_RETRIES; n++) {
++		/* RNDRRS sets Z on failure */
++		asm volatile ("mrs %0, s3_3_c2_c4_1\n"
++			      "cset %1, ne" : "=r" (*v), "=r" (ok) : : "cc");
++		if (ok)
++			return true;
++	}
++
++	return false;
++}
++
++/* Feasibility only: a product uses the entropy source of its SoC. */
++TEE_Result hw_get_random_bytes(void *buf, size_t len)
++{
++	uint8_t *p = buf;
++	uint64_t isar0 = 0;
++
++	asm volatile ("mrs %0, id_aa64isar0_el1" : "=r" (isar0));
++	if (!(isar0 >> 60))
++		return TEE_ERROR_NOT_SUPPORTED;
++
++	while (len) {
++		uint64_t v = 0;
++		size_t n = MIN(len, sizeof(v));
++
++		if (!rndr64(&v))
++			return TEE_ERROR_NO_DATA;
++		memcpy(p, &v, n);
++		memzero_explicit(&v, sizeof(v));
++		p += n;
++		len -= n;
++	}
++
++	return TEE_SUCCESS;
++}
+diff --git a/core/lib/wolfcrypt/simd.c b/core/lib/wolfcrypt/simd.c
+new file mode 100644
+index 0000000000..3199b3c5de
+--- /dev/null
++++ b/core/lib/wolfcrypt/simd.c
+@@ -0,0 +1,62 @@
++// SPDX-License-Identifier: BSD-2-Clause
++#include <kernel/vfp.h>
++#include <util.h>
++
++#include "wolf.h"
++#include <wolfssl/wolfcrypt/sha.h>
++#include <wolfssl/wolfcrypt/sha256.h>
++#include <wolfssl/wolfcrypt/sha512.h>
++#include <wolfssl/wolfcrypt/sha3.h>
++
++#undef Transform_Sha_Len_neon
++#undef Transform_Sha_Len_crypto
++#undef Transform_Sha256_Len_neon
++#undef Transform_Sha256_Len_crypto
++#undef Transform_Sha512_Len_neon
++#undef Transform_Sha512_Len_crypto
++#undef BlockSha3_crypto
++
++void Transform_Sha_Len_neon(wc_Sha *sha, const byte *data, word32 len);
++void Transform_Sha_Len_crypto(wc_Sha *sha, const byte *data, word32 len);
++void Transform_Sha256_Len_neon(wc_Sha256 *sha, const byte *data, word32 len);
++void Transform_Sha256_Len_crypto(wc_Sha256 *sha, const byte *data, word32 len);
++void Transform_Sha512_Len_neon(wc_Sha512 *sha, const byte *data, word32 len);
++void Transform_Sha512_Len_crypto(wc_Sha512 *sha, const byte *data, word32 len);
++void BlockSha3_crypto(word64 *s);
++
++#define WITH_SIMD(call) do {						\
++		if (vfp_is_enabled()) {					\
++			call;						\
++		} else {						\
++			uint32_t simd = wolf_simd_begin();		\
++									\
++			call;						\
++			wolf_simd_end(simd);				\
++		}							\
++	} while (0)
++
++#define SHA_WRAP(name, ctx_type, func)					\
++void name(ctx_type *sha, const byte *data, word32 len)			\
++{									\
++	while (len) {							\
++		word32 n = MIN(len, (word32)SIMD_CHUNK);		\
++									\
++		WITH_SIMD(func(sha, data, n));				\
++		data += n;						\
++		len -= n;						\
++	}								\
++}
++
++#ifdef WOLF_SHA1_ASM
++SHA_WRAP(wolf_sha_neon, wc_Sha, Transform_Sha_Len_neon)
++SHA_WRAP(wolf_sha_crypto, wc_Sha, Transform_Sha_Len_crypto)
++#endif
++SHA_WRAP(wolf_sha256_neon, wc_Sha256, Transform_Sha256_Len_neon)
++SHA_WRAP(wolf_sha256_crypto, wc_Sha256, Transform_Sha256_Len_crypto)
++SHA_WRAP(wolf_sha512_neon, wc_Sha512, Transform_Sha512_Len_neon)
++SHA_WRAP(wolf_sha512_crypto, wc_Sha512, Transform_Sha512_Len_crypto)
++
++void wolf_sha3_crypto(word64 *s)
++{
++	WITH_SIMD(BlockSha3_crypto(s));
++}
+diff --git a/core/lib/wolfcrypt/sub.mk b/core/lib/wolfcrypt/sub.mk
+new file mode 100644
+index 0000000000..fcdce77621
+--- /dev/null
++++ b/core/lib/wolfcrypt/sub.mk
+@@ -0,0 +1,40 @@
++cppflags-lib-y += -DWOLFSSL_USER_SETTINGS
++cppflags-lib-y += -U__linux__ -U__linux -Ulinux -U__unix__ -U__unix -Uunix
++cflags-lib-y += -Wno-undef -Wno-redundant-decls -Wno-missing-prototypes
++cflags-lib-y += -Wno-missing-declarations -Wno-strict-prototypes
++cflags-lib-y += -Wno-declaration-after-statement -Wno-switch-default
++cflags-lib-y += -Wno-nested-externs -Wno-unused-parameter -Wno-shadow
++cflags-lib-y += -Wno-cast-align -Wno-aggregate-return -Wno-suggest-attribute=noreturn
++# Assembly for the SHA-512 and SHA-3 instructions, only used if the CPU has them
++aflags-y += -march=armv8.2-a
++incdirs-lib-y += .
++incdirs-lib-y += wolfssl
++
++srcs-y += init.c rng.c hash.c mac.c cipher.c authenc.c
++srcs-$(CFG_WOLFCRYPT_RNDR_SEED) += seed_rndr.c
++srcs-y += bignum.c rsa.c
++srcs-$(CFG_CRYPTO_ED25519) += ed25519.c
++srcs-$(CFG_CRYPTO_ECC) += ecc.c
++
++wc-module-srcs := hmac random kdf rsa ecc aes sha sha256 sha512 sha3 cmac
++wc-module-srcs += ed25519 pwdbased
++ifeq ($(CFG_WOLFCRYPT_FIPS),y)
++wc-module-srcs := wolfcrypt_first $(wc-module-srcs) fips fips_test wolfcrypt_last
++endif
++ifneq ($(CFG_WOLFCRYPT_FIPS_HASH),)
++cppflags-wolfssl/wolfcrypt/src/fips_test.c-y += -DWOLFCRYPT_FIPS_CORE_HASH_VALUE=$(CFG_WOLFCRYPT_FIPS_HASH)
++endif
++wc-other-srcs := hash cpuid sp_int logging wc_port error signature wolfmath
++wc-other-srcs += memory asn coding fe_operations ge_operations md5 wc_encrypt
++srcs-y += $(patsubst %,wolfssl/wolfcrypt/src/%.c,$(wc-module-srcs) $(wc-other-srcs))
++srcs-$(CFG_WOLFCRYPT_ARM_CE) += wolfssl/wolfcrypt/src/port/arm/armv8-aes-asm.S
++srcs-$(CFG_WOLFCRYPT_ARM_CE) += wolfssl/wolfcrypt/src/port/arm/armv8-curve25519.S
++srcs-$(CFG_WOLFCRYPT_ARM_CE) += wolfssl/wolfcrypt/src/port/arm/armv8-sha256-asm.S
++srcs-$(CFG_WOLFCRYPT_ARM_CE) += wolfssl/wolfcrypt/src/port/arm/armv8-sha512-asm.S
++srcs-$(CFG_WOLFCRYPT_ARM_CE) += wolfssl/wolfcrypt/src/port/arm/armv8-sha3-asm.S
++srcs-$(CFG_WOLFCRYPT_ARM_CE) += simd.c
++# Not in wolfSSL 5.9.4 and earlier
++ifneq ($(wildcard $(sub-dir)/wolfssl/wolfcrypt/src/port/arm/armv8-sha1-asm.S),)
++srcs-$(CFG_WOLFCRYPT_ARM_CE) += wolfssl/wolfcrypt/src/port/arm/armv8-sha1-asm.S
++cppflags-simd.c-y += -DWOLF_SHA1_ASM
++endif
+diff --git a/core/lib/wolfcrypt/user_settings.h b/core/lib/wolfcrypt/user_settings.h
+new file mode 100644
+index 0000000000..28729ed8cf
+--- /dev/null
++++ b/core/lib/wolfcrypt/user_settings.h
+@@ -0,0 +1,151 @@
++/* SPDX-License-Identifier: BSD-2-Clause */
++#ifndef WOLFCRYPT_OPTEE_USER_SETTINGS_H
++#define WOLFCRYPT_OPTEE_USER_SETTINGS_H
++
++#ifndef __ASSEMBLER__
++#include <stddef.h>
++#include <stdint.h>
++#endif
++
++/* Environment: OP-TEE core, S-EL1 */
++#define WOLFCRYPT_ONLY
++#define SINGLE_THREADED		/* the adapter serializes shared state */
++#define NO_FILESYSTEM
++#define NO_WRITEV
++#define NO_MAIN_DRIVER
++#define NO_ASN_TIME
++#define NO_CRYPT_TEST
++#define NO_CRYPT_BENCHMARK
++#define WOLFSSL_NO_SOCK
++#define NO_STDIO_FILESYSTEM
++#define WOLFSSL_SMALL_STACK
++#define FALL_THROUGH __attribute__((__fallthrough__))
++#define WOLFSSL_GENERAL_ALIGNMENT 8
++#define SIZEOF_LONG 8
++#define SIZEOF_LONG_LONG 8
++#define HAVE___UINT128_T 1
++#define USE_WOLF_STRTOK
++#define USE_WOLF_STRSEP
++#define USE_WOLF_STRCASECMP
++#define USE_WOLF_STRNCASECMP
++#define XATOI(s) 0
++#define WOLFSSL_NO_DER_TO_PEM
++#define WOLFSSL_NO_PEM
++#define NO_CERTS
++#define WOLFSSL_ASN_TEMPLATE
++
++/* RNG */
++#define HAVE_HASHDRBG
++#define WOLFSSL_DRBG_SHA512
++#define WC_RNG_SEED_CB
++#ifndef __ASSEMBLER__
++int wolf_seed(unsigned char *seed, unsigned int sz);
++#endif
++#define CUSTOM_RAND_GENERATE_SEED wolf_seed
++
++/* Big number */
++#define WOLFSSL_SP_MATH_ALL
++#define WOLFSSL_SP_ARM64
++#define SP_WORD_SIZE 64
++#define SP_INT_BITS 4096
++#define TFM_TIMING_RESISTANT
++#define ECC_TIMING_RESISTANT
++#define WC_RSA_BLINDING
++#define WOLFSSL_PUBLIC_MP
++
++/* Symmetric */
++#define HAVE_AESGCM
++#define GCM_TABLE_4BIT
++#define WOLFSSL_AESGCM_STREAM
++#define WOLFSSL_AES_COUNTER
++#define WOLFSSL_AES_DIRECT
++#define HAVE_AES_ECB
++#define WOLFSSL_AES_XTS
++#define WOLFSSL_AESXTS_STREAM
++#define WOLFSSL_CMAC
++#define HAVE_AESCCM
++#ifdef CFG_WOLFCRYPT_ARM_CE
++#define WOLFSSL_ARMASM
++#define WOLFSSL_ARMASM_NEON_NO_TABLE_LOOKUP
++#define WOLFSSL_ARMASM_CRYPTO_SHA512
++#define WOLFSSL_ARMASM_CRYPTO_SHA3
++#define WOLFSSL_AARCH64_PRIVILEGE_MODE
++#ifndef __ASSEMBLER__
++/* Hashing is called from everywhere, so simd.c enables SIMD per call */
++#define Transform_Sha_Len_neon		wolf_sha_neon
++#define Transform_Sha_Len_crypto	wolf_sha_crypto
++#define Transform_Sha256_Len_neon	wolf_sha256_neon
++#define Transform_Sha256_Len_crypto	wolf_sha256_crypto
++#define Transform_Sha512_Len_neon	wolf_sha512_neon
++#define Transform_Sha512_Len_crypto	wolf_sha512_crypto
++#define BlockSha3_crypto		wolf_sha3_crypto
++#endif
++#endif
++
++/* Hash */
++#define WOLFSSL_SHA224
++#define WOLFSSL_SHA384
++#define WOLFSSL_SHA512
++#define WOLFSSL_SHA3
++#define WOLFSSL_SHAKE128
++#define WOLFSSL_SHAKE256
++#define HAVE_HKDF
++#define HAVE_PBKDF2
++
++/* Asymmetric */
++#define WOLFSSL_KEY_GEN
++#define WC_RSA_PSS
++#define WOLFSSL_PSS_LONG_SALT
++#define WC_RSA_NO_PADDING
++#define WC_RSA_DIRECT
++#define HAVE_ECC
++#define ECC_SHAMIR
++#define ECC_USER_CURVES
++#define HAVE_ECC192
++#define HAVE_ECC224
++#define HAVE_ECC256
++#define HAVE_ECC384
++#define HAVE_ECC521
++#define ECC_MIN_KEY_SZ 192
++#define HAVE_ECC_CDH
++#define WOLFSSL_VALIDATE_ECC_IMPORT
++#define WOLFSSL_VALIDATE_ECC_KEYGEN
++#define HAVE_ED25519
++#define HAVE_ED25519_KEY_IMPORT
++
++#ifdef CFG_WOLFCRYPT_FIPS
++#define HAVE_FIPS
++#define HAVE_FIPS_VERSION 7
++#define HAVE_FIPS_VERSION_MAJOR 7
++#define HAVE_FIPS_VERSION_MINOR 0
++#define HAVE_FIPS_VERSION_PATCH 0
++#define WOLFSSL_FIPS_READY
++#define NO_ATTRIBUTE_CONSTRUCTOR
++#define NO_THREAD_LS
++#define WC_RNG_EXTRAS
++#define WOLFSSL_BASE64_ENCODE
++#define WOLFSSL_ECDSA_SET_K
++#define WC_SRTP_KDF
++#define HAVE_AES_KEYWRAP
++#define WOLFSSL_AES_OFB
++#define WOLFSSL_AES_CFB
++#define HAVE_ED25519_SIGN
++#define WOLFSSL_ED25519_STREAMING_VERIFY
++#else
++#define RSA_MIN_SIZE 256
++#endif
++
++/* Off */
++#define NO_OLD_TLS
++#define NO_TLS
++#define NO_PSK
++#define NO_DH
++#define NO_DSA
++#define NO_DES3
++#define NO_RC4
++#define NO_MD4
++#ifndef CFG_CRYPTO_MD5
++#define NO_MD5
++#endif
++
++#endif
+diff --git a/core/lib/wolfcrypt/wolf.h b/core/lib/wolfcrypt/wolf.h
+new file mode 100644
+index 0000000000..9662af9b88
+--- /dev/null
++++ b/core/lib/wolfcrypt/wolf.h
+@@ -0,0 +1,64 @@
++/* SPDX-License-Identifier: BSD-2-Clause */
++#ifndef WOLF_H
++#define WOLF_H
++
++#include <user_settings.h>
++#include <wolfssl/wolfcrypt/settings.h>
++#include <wolfssl/wolfcrypt/types.h>
++#include <wolfssl/wolfcrypt/error-crypt.h>
++#include <wolfssl/wolfcrypt/random.h>
++#include <wolfssl/wolfcrypt/hash.h>
++
++#include <kernel/thread.h>
++#include <tee_api_types.h>
++#include <tee_api_defines.h>
++
++struct bignum;
++
++/*
++ * The DRBG and the module's private key read flag are shared by all cores.
++ * Holding the RNG also serializes every use of PRIVATE_KEY_UNLOCK().
++ */
++WC_RNG *wolf_rng_get(void);
++void wolf_rng_put(void);
++TEE_Result wolf_rng_start(void);
++
++/* Longest input passed to wolfCrypt at once, its lengths are 32 bits */
++#define MAX_CHUNK	(1U << 30)
++
++/* Bounds the time interrupts are masked, a multiple of every block size */
++#define SIMD_CHUNK	4096
++
++/*
++ * AES uses the Armv8 crypto instructions, so every call into it goes between
++ * these two. Foreign interrupts are masked and the calls do not nest.
++ */
++#ifdef CFG_WOLFCRYPT_ARM_CE
++static inline uint32_t wolf_simd_begin(void)
++{
++	return thread_kernel_enable_vfp();
++}
++
++static inline void wolf_simd_end(uint32_t state)
++{
++	thread_kernel_disable_vfp(state);
++}
++#else
++static inline uint32_t wolf_simd_begin(void)
++{
++	return 0;
++}
++
++static inline void wolf_simd_end(uint32_t state __unused)
++{
++}
++#endif
++
++/* Right align @bn in @buf, zero padded. Returns false if it does not fit. */
++bool wolf_bn2bin_pad(const struct bignum *bn, uint8_t *buf, size_t len);
++
++/* Hash used by a TEE algorithm, WC_HASH_TYPE_NONE if unsupported. */
++enum wc_HashType wolf_hash_type(uint32_t algo);
++int wolf_mgf(enum wc_HashType type);
++
++#endif

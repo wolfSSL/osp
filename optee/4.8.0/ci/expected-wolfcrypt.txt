@@ -1,0 +1,28 @@
+# xtest failures that are expected. A test case stops at its first failure, so
+# the rest of its subtests may be listed or not run.
+
+# The test system has no tee-supplicant plugins
+regression_1033
+
+# Algorithms the port leaves out: SM3, SM4, DSA, DH
+regression_4002
+regression_4002.25
+regression_4003
+regression_4003.35
+regression_4006_dsa
+regression_4006_dsa.1
+regression_4007_dh
+regression_4007_dh.1
+regression_4007_dsa
+regression_4007_dsa.1
+regression_4008
+regression_4008.1
+
+# AES-XTS with two identical key halves
+regression_4017
+regression_4017.7
+regression_4017.8
+regression_4017.9
+regression_4017.10
+regression_4017.11
+regression_4017.12

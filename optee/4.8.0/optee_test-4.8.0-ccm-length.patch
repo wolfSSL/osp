@@ -1,0 +1,110 @@
+--- a/host/xtest/regression_4000.c
++++ b/host/xtest/regression_4000.c
+@@ -7081,3 +7081,107 @@
+ 
+ ADBG_CASE_DEFINE(regression, 4017, xtest_tee_test_4017,
+ 		 "Test TEE Internal API Cipher block buffering");
++
++static TEEC_Result ccm_len_final(TEEC_Session *s, TEE_OperationHandle oph,
++				 uint32_t mode, size_t len)
++{
++	TEEC_Operation op = TEEC_OPERATION_INITIALIZER;
++	uint32_t cmd = TA_CRYPT_CMD_AE_ENCRYPT_FINAL;
++	uint8_t src[48] = { };
++	uint8_t dst[48] = { };
++	uint8_t tag[16] = { };
++
++	op.params[0].value.a = (uint32_t)(uintptr_t)oph;
++	op.params[1].tmpref.buffer = src;
++	op.params[1].tmpref.size = len;
++	op.params[2].tmpref.buffer = dst;
++	op.params[2].tmpref.size = sizeof(dst);
++	op.params[3].tmpref.buffer = tag;
++	op.params[3].tmpref.size = sizeof(tag);
++	op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT,
++					 TEEC_MEMREF_TEMP_INPUT,
++					 TEEC_MEMREF_TEMP_OUTPUT,
++					 TEEC_MEMREF_TEMP_OUTPUT);
++	if (mode == TEE_MODE_DECRYPT) {
++		cmd = TA_CRYPT_CMD_AE_DECRYPT_FINAL;
++		op.paramTypes = TEEC_PARAM_TYPES(TEEC_VALUE_INPUT,
++						 TEEC_MEMREF_TEMP_INPUT,
++						 TEEC_MEMREF_TEMP_OUTPUT,
++						 TEEC_MEMREF_TEMP_INPUT);
++	}
++
++	return TEEC_InvokeCommand(s, cmd, &op, NULL);
++}
++
++/*
++ * The CCM tag covers the payload length given at init, so any other amount
++ * of data is an error, which panics the TA.
++ */
++static void xtest_tee_test_4018(ADBG_Case_t *c)
++{
++	static const struct {
++		const char *name;
++		uint32_t mode;
++		size_t declared;
++		size_t actual;
++		TEEC_Result res;
++	} cases[] = {
++		{ "encrypt exact", TEE_MODE_ENCRYPT, 32, 32, TEEC_SUCCESS },
++		{ "encrypt short", TEE_MODE_ENCRYPT, 32, 16,
++		  TEEC_ERROR_TARGET_DEAD },
++		{ "encrypt short by one", TEE_MODE_ENCRYPT, 32, 31,
++		  TEEC_ERROR_TARGET_DEAD },
++		{ "encrypt none", TEE_MODE_ENCRYPT, 32, 0,
++		  TEEC_ERROR_TARGET_DEAD },
++		{ "encrypt long", TEE_MODE_ENCRYPT, 32, 33,
++		  TEEC_ERROR_TARGET_DEAD },
++		{ "decrypt exact, bad tag", TEE_MODE_DECRYPT, 32, 32,
++		  TEE_ERROR_MAC_INVALID },
++		{ "decrypt short", TEE_MODE_DECRYPT, 32, 16,
++		  TEEC_ERROR_TARGET_DEAD },
++		{ "decrypt long", TEE_MODE_DECRYPT, 32, 33,
++		  TEEC_ERROR_TARGET_DEAD },
++	};
++	static const uint8_t key[16] = { 1 };
++	static const uint8_t nonce[12] = { 2 };
++	TEE_ObjectHandle key_handle = TEE_HANDLE_NULL;
++	TEE_OperationHandle op = TEE_HANDLE_NULL;
++	TEE_Attribute attr = { };
++	TEEC_Session session = { };
++	uint32_t ret_orig = 0;
++	size_t n = 0;
++
++	attr.attributeID = TEE_ATTR_SECRET_VALUE;
++	attr.content.ref.buffer = (void *)key;
++	attr.content.ref.length = sizeof(key);
++
++	for (n = 0; n < ARRAY_SIZE(cases); n++) {
++		Do_ADBG_BeginSubCase(c, "CCM length %s", cases[n].name);
++		if (!ADBG_EXPECT_TEEC_SUCCESS(c,
++			xtest_teec_open_session(&session, &crypt_user_ta_uuid,
++						NULL, &ret_orig)))
++			return;
++		if (ADBG_EXPECT_TEEC_SUCCESS(c,
++			ta_crypt_cmd_allocate_operation(c, &session, &op,
++				TEE_ALG_AES_CCM, cases[n].mode, 128)) &&
++		    ADBG_EXPECT_TEEC_SUCCESS(c,
++			ta_crypt_cmd_allocate_transient_object(c, &session,
++				TEE_TYPE_AES, 128, &key_handle)) &&
++		    ADBG_EXPECT_TEEC_SUCCESS(c,
++			ta_crypt_cmd_populate_transient_object(c, &session,
++				key_handle, &attr, 1)) &&
++		    ADBG_EXPECT_TEEC_SUCCESS(c,
++			ta_crypt_cmd_set_operation_key(c, &session, op,
++				key_handle)) &&
++		    ADBG_EXPECT_TEEC_SUCCESS(c,
++			ta_crypt_cmd_ae_init(c, &session, op, nonce,
++				sizeof(nonce), 16, 0, cases[n].declared)))
++			ADBG_EXPECT_TEEC_RESULT(c, cases[n].res,
++				ccm_len_final(&session, op, cases[n].mode,
++					      cases[n].actual));
++		TEEC_CloseSession(&session);
++		Do_ADBG_EndSubCase(c, "CCM length %s", cases[n].name);
++	}
++}
++ADBG_CASE_DEFINE(regression, 4018, xtest_tee_test_4018,
++		"Test AES-CCM payload length checks");
