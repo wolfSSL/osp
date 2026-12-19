@@ -44,6 +44,7 @@ Each project port included in this repository is contained in its own subdirecto
 | openpegasus  | Open source DMTF CIM and WBEM | [Link](https://collaboration.opengroup.org/pegasus/) | [Link](https://www.wolfssl.com/openpegasus-port-support-added-wolfssl/) | [README](./openpegasus/2.14.1/README.md) |
 | openresty | Nginx and LuaJIT-based web platform | [Link](https://openresty.org/en/) | | [README](./openresty/INSTRUCTIONS.md) |
 | openssh-patches | OpenSSH | [Link](https://www.openssh.com/) | [Link](https://www.wolfssl.com/wolfssl-openssh-expanded-openssl-compatibility/) | [README](./openssh-patches/README) |
+| pfsense-ipsec | pfSense kernel IPsec (AES-GCM ESP) on wolfCrypt | [Link](https://www.pfsense.org/) | | [README](./pfsense-ipsec/README.md) |
 | ppp | Paul's PPP Package | [Link](https://ppp.samba.org/) | | [README](./ppp/README) |
 | Python | Python language and interpreter | [Link](https://www.python.org/) | | [README](./Python/README.txt) |
 | qt | Qt | [Link](https://www.qt.io/) | [Link](https://www.wolfssl.com/building-qt-with-wolfssl/) | [README](./qt/README.md) |
