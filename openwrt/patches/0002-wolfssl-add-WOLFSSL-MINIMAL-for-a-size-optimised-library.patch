@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrew Hutchings <andrew@wolfssl.com>
 Date: Tue, 27 Oct 2026 16:00:00 +0000
-Subject: [PATCH 2/8] wolfssl: add WOLFSSL_MINIMAL for a size-optimised library
+Subject: [PATCH 2/9] wolfssl: add WOLFSSL_MINIMAL for a size-optimised library
 
 The library is built with the OpenSSL compatibility layer, stunnel,
 lighty and OpenVPN support and fastmath with FP_MAX_BITS=8192 so that any
@@ -14,15 +14,16 @@ select, the existing feature options default to off, and features no
 OpenWrt package needs in this mode (DES3, PKCS#12, ML-KEM, SHA-3, old TLS)
 are turned off. sp-math-all is used instead of fastmath, and the RSA limit
 is set to 4096 bits explicitly, because without DH wolfSSL otherwise sizes
-its bignums for 3072-bit RSA and 4096-bit root CAs fail to verify.
+its bignums for 3072-bit RSA and 4096-bit root CAs fail to verify. SAN
+support includes IP addresses, as the full-featured library does.
 
 Also add WOLFSSL_LOW_RESOURCE and WOLFSSL_HAS_ERRORSTRINGS for further
 trimming. With WOLFSSL_MINIMAL off the build is unchanged (same options.h
 and library size).
 ---
- package/libs/wolfssl/Config.in | 64 ++++++++++++++++++++++++++++++++++++------
- package/libs/wolfssl/Makefile  | 58 ++++++++++++++++++++++++++++++++------
- 2 files changed, 104 insertions(+), 18 deletions(-)
+ package/libs/wolfssl/Config.in | 64 +++++++++++++++++++++++++++++-----
+ package/libs/wolfssl/Makefile  | 59 ++++++++++++++++++++++++++-----
+ 2 files changed, 105 insertions(+), 18 deletions(-)
 
 diff --git a/package/libs/wolfssl/Config.in b/package/libs/wolfssl/Config.in
 index 7c154ccb31..4fdb912fc3 100644
@@ -150,7 +151,7 @@ index 7c154ccb31..4fdb912fc3 100644
  	bool
  
 diff --git a/package/libs/wolfssl/Makefile b/package/libs/wolfssl/Makefile
-index ea7ccf52f6..8402a34d88 100644
+index ea7ccf52f6..5983976084 100644
 --- a/package/libs/wolfssl/Makefile
 +++ b/package/libs/wolfssl/Makefile
 @@ -41,7 +41,13 @@ PKG_CONFIG_DEPENDS:=\
@@ -186,7 +187,7 @@ index ea7ccf52f6..8402a34d88 100644
  	--enable-altcertchains \
  	--$(if $(CONFIG_PACKAGE_libwolfssl-benchmark),enable,disable)-crypttests \
  	--disable-examples \
-@@ -153,6 +153,44 @@ CONFIGURE_ARGS += \
+@@ -153,6 +153,45 @@ CONFIGURE_ARGS += \
  	--$(if $(CONFIG_WOLFSSL_HAS_ECC448),enable,disable)-curve448 \
  	--$(if $(CONFIG_WOLFSSL_HAS_OPENVPN),enable,disable)-openvpn
  
@@ -199,6 +200,7 @@ index ea7ccf52f6..8402a34d88 100644
 +	--$(if $(CONFIG_WOLFSSL_HAS_CERTGEN),enable,disable)-certext \
 +	--$(if $(CONFIG_WOLFSSL_HAS_TLSV10),enable,disable)-oldtls \
 +	--$(if $(CONFIG_WOLFSSL_HAS_ERRORSTRINGS),enable,disable)-errorstrings \
++	--$(if $(CONFIG_WOLFSSL_ALT_NAMES),enable,disable)-ip-alt-name \
 +	--$(if $(CONFIG_WOLFSSL_LOW_RESOURCE),enable,disable)-lowresource \
 +	--$(if $(CONFIG_WOLFSSL_HAS_WPAS),enable,disable)-des3 \
 +	--$(if $(CONFIG_WOLFSSL_HAS_WPAS),enable,disable)-pkcs12 \
@@ -231,7 +233,7 @@ index ea7ccf52f6..8402a34d88 100644
  define Package/libwolfsslcpu-crypto/preinst-aarch64
  #!/bin/sh
  exec >&2
-@@ -202,8 +240,10 @@ CONFIGURE_ARGS += \
+@@ -202,8 +241,10 @@ CONFIGURE_ARGS += \
  endif
  
  ifeq ($(CONFIG_WOLFSSL_HAS_WPAS),y)
@@ -245,5 +247,5 @@ index ea7ccf52f6..8402a34d88 100644
  
  # The library file name carries the ABI version, which changes with the
 -- 
-2.47.0
+2.54.0 (Apple Git-157)
 

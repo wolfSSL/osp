@@ -44,6 +44,7 @@ apk-tools, hostap and LuCI.
 | 0006 | apk: wolfSSL crypto backend and `apk-wolfssl` variant, as a package patch |
 | 0007 | build: `USE_WOLFSSL` global option |
 | 0008 | wolfssl: choice of ECC code, wolfSSL's fast SP code for P-256 by default (its ARM64 assembly on aarch64); wolfSSL patches so generic P-384 keeps its speed and hostapd's SAE uses the SP code |
+| 0009 | ustream-ssl: backport of the fix for sending the queued request to a peer rejected for its host name (GHSA-w2jm-pvcf-5gwp), as carried by OpenWrt 25.12; drop it when moving to an OpenWrt with ustream-ssl `56be6cb` or later |
 
 `luci/` applies to the LuCI feed: adds `luci-ssl-wolfssl` and makes
 `luci-ssl` follow `USE_WOLFSSL`.
@@ -103,6 +104,9 @@ space left for settings and packages is unchanged:
 TLS library: mbedTLS 639,300 bytes (234,820 xz); wolfSSL minimal 642,928
 bytes (240,164 xz) with fast P-256, 597,656 bytes (210,668 xz) with generic
 ECC. The stock wolfSSL package config is 1,429,756 bytes.
+
+These results predate IP address SAN support in the minimal library, which
+adds about 4 KB (0.7 KB xz).
 
 RAM, measured with an LD_PRELOAD heap tracker (same numbers in QEMU and on
 the GL-AR300M16):
@@ -165,6 +169,12 @@ In QEMU (malta/be, 128 and 64 MB) and on a GL-AR300M16:
   wrong host name, self-signed, expired and untrusted-root certificates
   rejected (and accepted with `--no-check-certificate`); 14 MB download.
 - uhttpd/LuCI over TLS 1.3 and 1.2 with EC (px5g) and RSA certificates.
+- HTTPS client against a local server that records what it receives (QEMU,
+  TLS 1.2 and 1.3): nothing is sent to a server with a certificate for
+  another name, whether the handshake completes at once, late, or stalls
+  after the certificate; IPv4 and IPv6 addresses match only an IP SAN.
+- ustream-ssl server that requires client certificates: missing and
+  untrusted ones are rejected (QEMU).
 - apk: `apk update` and `apk add` from the official snapshot feeds; a
   tampered index is rejected; RSA-2048, RSA-4096 and ECDSA P-384 signed
   indexes verify, with key ids matching the OpenSSL backend.
@@ -194,6 +204,11 @@ In QEMU (malta/be, 128 and 64 MB) and on a GL-AR300M16:
   yet.
 - ustream-ssl native backend: no client session resumption (the mbedTLS
   backend caches one session per context).
+- ustream-ssl native backend: a server with `require_validation` set rejects
+  clients that send no certificate; the other backends accept them and leave
+  `valid_cert` unset.
+- Devices with `uencrypt` in their default packages get the OpenSSL
+  compatibility layer, which makes the library about 120 KB (xz) larger.
 - `WOLFSSL_LOW_RESOURCE` makes TLS handshakes about 5x slower on MIPS
   (likely `CURVE25519_SMALL`); not recommended as is.
 - 802.11r only tested in QEMU (needs two APs for a real client).

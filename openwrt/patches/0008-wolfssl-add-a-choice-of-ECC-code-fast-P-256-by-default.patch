@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrew Hutchings <andrew@wolfssl.com>
 Date: Wed, 28 Oct 2026 08:28:19 +0000
-Subject: [PATCH 8/8] wolfssl: add a choice of ECC code, fast P-256 by default
+Subject: [PATCH 8/9] wolfssl: add a choice of ECC code, fast P-256 by default
 
 With WOLFSSL_MINIMAL the library uses wolfSSL's generic ECC code, which on
 a 650 MHz MIPS 24Kc takes 42 ms for a P-256 signature: three times slower
@@ -31,11 +31,13 @@ Two wolfSSL patches go with it:
   SAE with P-256 then takes 162 ms per connection instead of 363 ms
   (mbedTLS: 290 ms), and 52 ms of AP CPU instead of 185 ms.
 ---
- package/libs/wolfssl/Config.in                     |  37 ++++++
- package/libs/wolfssl/Makefile                      |  19 ++-
- ...-fixed-size-ECC-routines-with-sp-math-all.patch |  91 ++++++++++++++
- ...SP-code-in-wc_ecc_mulmod-with-sp-math-all.patch | 131 +++++++++++++++++++++
+ package/libs/wolfssl/Config.in                |  37 +++++
+ package/libs/wolfssl/Makefile                 |  19 ++-
+ ...d-size-ECC-routines-with-sp-math-all.patch |  91 ++++++++++++
+ ...de-in-wc_ecc_mulmod-with-sp-math-all.patch | 131 ++++++++++++++++++
  4 files changed, 277 insertions(+), 1 deletion(-)
+ create mode 100644 package/libs/wolfssl/patches/110-sp_int-keep-fixed-size-ECC-routines-with-sp-math-all.patch
+ create mode 100644 package/libs/wolfssl/patches/111-ecc-use-SP-code-in-wc_ecc_mulmod-with-sp-math-all.patch
 
 diff --git a/package/libs/wolfssl/Config.in b/package/libs/wolfssl/Config.in
 index 4fdb912fc3..fceaea6a43 100644
@@ -86,7 +88,7 @@ index 4fdb912fc3..fceaea6a43 100644
  	bool "Include AES-CCM support"
  	default y if !WOLFSSL_MINIMAL
 diff --git a/package/libs/wolfssl/Makefile b/package/libs/wolfssl/Makefile
-index 8402a34d88..faffaf83ba 100644
+index 5983976084..f36fc2c8d3 100644
 --- a/package/libs/wolfssl/Makefile
 +++ b/package/libs/wolfssl/Makefile
 @@ -47,7 +47,9 @@ PKG_CONFIG_DEPENDS:=\
@@ -100,7 +102,7 @@ index 8402a34d88..faffaf83ba 100644
  
  PKG_ABI_VERSION:=$(PKG_VERSION).$(call version_abbrev,$(call confvar,$(PKG_CONFIG_DEPENDS)))
  
-@@ -181,6 +183,21 @@ CONFIGURE_ARGS += --enable-aeskeywrap --enable-cmac --enable-md5 --enable-compke
+@@ -182,6 +184,21 @@ CONFIGURE_ARGS += --enable-aeskeywrap --enable-cmac --enable-md5 --enable-compke
  	--enable-pwdbased
  TARGET_CFLAGS += -DWOLFSSL_PUBLIC_MP -DWOLFSSL_PUBLIC_ECC_ADD_DBL
  endif

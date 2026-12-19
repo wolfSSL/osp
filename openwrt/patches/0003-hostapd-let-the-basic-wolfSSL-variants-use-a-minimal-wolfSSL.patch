@@ -1,28 +1,33 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrew Hutchings <andrew@wolfssl.com>
 Date: Tue, 27 Oct 2026 16:00:00 +0000
-Subject: [PATCH 3/8] hostapd: let the basic wolfSSL variants use a minimal wolfSSL
+Subject: [PATCH 3/9] hostapd: let the basic wolfSSL variants use a minimal
+ wolfSSL
 
 wpad-basic-wolfssl selected the full WPAS feature set (OCSP, DH, session
 tickets, ...), which only the EAP-capable variants need. Have the basic
 variants select WOLFSSL_HAS_WPA_BASIC and ARC4 instead, and make
-hostapd-wolfssl, which has an EAP server, select the full set.
+hostapd-wolfssl, which has an EAP server, and wpa-supplicant-mesh-wolfssl,
+which uses the full configuration, select the full set.
 
 crypto_wolfssl.c used MD4 and DH unconditionally although only MSCHAP,
 WPS, IKEv2 and EAP-EKE need them; guard them like RC4 and DES3 already are
 so a library without them can be used.
 ---
- package/network/services/hostapd/Config.in         | 11 +++++-
- ...wolfssl-allow-building-without-MD4-and-DH.patch | 43 ++++++++++++++++++++++
- 2 files changed, 53 insertions(+), 1 deletion(-)
+ package/network/services/hostapd/Config.in    | 12 +++++-
+ ...sl-allow-building-without-MD4-and-DH.patch | 43 +++++++++++++++++++
+ 2 files changed, 54 insertions(+), 1 deletion(-)
+ create mode 100644 package/network/services/hostapd/patches/145-wolfssl-allow-building-without-MD4-and-DH.patch
 
 diff --git a/package/network/services/hostapd/Config.in b/package/network/services/hostapd/Config.in
-index 742cd78a14..7fb08d84fc 100644
+index 742cd78a14..a3aa42ccf3 100644
 --- a/package/network/services/hostapd/Config.in
 +++ b/package/network/services/hostapd/Config.in
-@@ -21,8 +21,8 @@ config WPA_WOLFSSL
+@@ -20,9 +20,10 @@ config WPA_MSG_MIN_PRIORITY
+ config WPA_WOLFSSL
  	bool
  	default PACKAGE_wpa-supplicant-wolfssl ||\
++	        PACKAGE_wpa-supplicant-mesh-wolfssl ||\
  	        PACKAGE_wpad-wolfssl ||\
 -	        PACKAGE_wpad-basic-wolfssl || \
  	        PACKAGE_wpad-mesh-wolfssl ||\
@@ -30,7 +35,7 @@ index 742cd78a14..7fb08d84fc 100644
  	        PACKAGE_eapol-test-wolfssl
  	select WOLFSSL_HAS_AES_CCM
  	select WOLFSSL_HAS_ARC4
-@@ -31,6 +31,15 @@ config WPA_WOLFSSL
+@@ -31,6 +32,15 @@ config WPA_WOLFSSL
  	select WOLFSSL_HAS_SESSION_TICKET
  	select WOLFSSL_HAS_WPAS
  
@@ -96,5 +101,5 @@ index 0000000000..5b0658f229
 + 
 + #ifdef CONFIG_FIPS
 -- 
-2.47.0
+2.54.0 (Apple Git-157)
 

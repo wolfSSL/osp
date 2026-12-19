@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrew Hutchings <andrew@wolfssl.com>
 Date: Tue, 27 Oct 2026 16:00:00 +0000
-Subject: [PATCH 7/8] build: add USE_WOLFSSL to use wolfSSL for the default packages
+Subject: [PATCH 7/9] build: add USE_WOLFSSL to use wolfSSL for the default
+ packages
 
 Add a global option that builds the default TLS users with wolfSSL
 instead of mbedTLS, without listing packages by hand:
@@ -13,20 +14,22 @@ instead of mbedTLS, without listing packages by hand:
 - tls_packages in rules.mk does the same for make-level package lists:
   the default package list, per-device root filesystems and the
   ImageBuilder
+- uencrypt-wolfssl selects the OpenSSL compatibility layer, which it uses
 - USE_APK implies apk-wolfssl instead of apk-mbedtls
 - WOLFSSL_MINIMAL is implied, and can be turned off for packages that
   expect the full-featured library
 
 With the option off, the package selection is unchanged.
 ---
- config/Config-build.in             | 16 +++++++++++++++-
+ config/Config-build.in             | 16 ++++++++++++-
  include/default-packages.mk        |  2 ++
  include/image.mk                   |  2 +-
  package/system/apk/Makefile        |  3 ++-
- rules.mk                           | 12 ++++++++++++
- scripts/target-metadata.pl         | 36 ++++++++++++++++++++++++++++++------
+ package/utils/uencrypt/Makefile    |  4 ++--
+ rules.mk                           | 12 ++++++++++
+ scripts/target-metadata.pl         | 36 +++++++++++++++++++++++++-----
  target/imagebuilder/files/Makefile |  2 +-
- 7 files changed, 63 insertions(+), 10 deletions(-)
+ 8 files changed, 65 insertions(+), 12 deletions(-)
 
 diff --git a/config/Config-build.in b/config/Config-build.in
 index cdc1b5d2bb..2a68198f35 100644
@@ -102,6 +105,28 @@ index 786077f35d..be86d3cedc 100644
    VARIANT:=wolfssl
    CONFLICTS:=apk-openssl
  endef
+diff --git a/package/utils/uencrypt/Makefile b/package/utils/uencrypt/Makefile
+index 94537be54d..06373ca4e3 100644
+--- a/package/utils/uencrypt/Makefile
++++ b/package/utils/uencrypt/Makefile
+@@ -4,7 +4,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=uencrypt
+-PKG_RELEASE:=6
++PKG_RELEASE:=7
+ 
+ PKG_LICENSE:=GPL-2.0-or-later
+ PKG_MAINTAINER:=Eneas U de Queiroz <cotequeiroz@gmail.com>
+@@ -66,7 +66,7 @@ define Package/uencrypt-wolfssl
+   $(Package/uencrypt/default)
+   VARIANT:=wolfssl
+   TITLE+= using wolfSSL
+-  DEPENDS:=+libwolfssl
++  DEPENDS:=+libwolfssl +@WOLFSSL_HAS_OPENSSL_EXTRA
+ endef
+ 
+ Package/uencrypt-wolfssl/description= \
 diff --git a/rules.mk b/rules.mk
 index 64e9291f7d..87b7ba93e0 100644
 --- a/rules.mk
@@ -207,5 +232,5 @@ index 271a30d230..76cc2de535 100644
  BUILD_PACKAGES:=$(filter-out $(filter -%,$(BUILD_PACKAGES)) $(patsubst -%,%,$(filter -%,$(BUILD_PACKAGES))),$(BUILD_PACKAGES))
  BUILD_PACKAGES:=$(USER_PACKAGES) $(BUILD_PACKAGES)
 -- 
-2.47.0
+2.54.0 (Apple Git-157)
 

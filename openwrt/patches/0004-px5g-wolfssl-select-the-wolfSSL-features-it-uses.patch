@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrew Hutchings <andrew@wolfssl.com>
 Date: Tue, 27 Oct 2026 16:00:00 +0000
-Subject: [PATCH 4/8] px5g-wolfssl: select the wolfSSL features it uses
+Subject: [PATCH 4/9] px5g-wolfssl: select the wolfSSL features it uses
 
 px5g generates keys and certificates with subject alternative names and
 key usage extensions. Select certificate generation, key generation and
@@ -25,5 +25,5 @@ index ba208f6ca5..8f8c17dd71 100644
    VARIANT:=wolfssl
  endef
 -- 
-2.47.0
+2.54.0 (Apple Git-157)
 

@@ -1,7 +1,8 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrew Hutchings <andrew@wolfssl.com>
 Date: Tue, 27 Oct 2026 16:00:00 +0000
-Subject: [PATCH 1/8] wolfssl: do not ship stale libraries after a config change
+Subject: [PATCH 1/9] wolfssl: do not ship stale libraries after a config
+ change
 
 The library file name carries the ABI version, which is derived from the
 package configuration. Rebuilding with different options in an existing
@@ -30,5 +31,5 @@ index 058de8a976..ea7ccf52f6 100644
  	$(INSTALL_DIR) $(1)/usr/include $(1)/usr/lib/pkgconfig
  	$(CP) $(PKG_INSTALL_DIR)/usr/include/* $(1)/usr/include/
 -- 
-2.47.0
+2.54.0 (Apple Git-157)
 

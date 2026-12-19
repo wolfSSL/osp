@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrew Hutchings <andrew@wolfssl.com>
 Date: Tue, 27 Oct 2026 16:00:00 +0000
-Subject: [PATCH 6/8] apk: add a wolfSSL crypto backend
+Subject: [PATCH 6/9] apk: add a wolfSSL crypto backend
 
 Add an apk-wolfssl variant built with a new crypto_wolfssl.c backend that
 uses the native wolfCrypt API: SHA-1/256/512 digests, RSA and ECDSA keys in
@@ -12,9 +12,10 @@ apk-mbedtls yields to apk-wolfssl when that is selected, as libustream and
 wpad variants do. The backend is carried as a patch until it is merged in
 apk-tools.
 ---
- package/system/apk/Makefile                        |  15 +-
- .../patches/0200-crypto-add-wolfSSL-backend.patch  | 615 +++++++++++++++++++++
+ package/system/apk/Makefile                   |  15 +-
+ .../0200-crypto-add-wolfSSL-backend.patch     | 615 ++++++++++++++++++
  2 files changed, 628 insertions(+), 2 deletions(-)
+ create mode 100644 package/system/apk/patches/0200-crypto-add-wolfSSL-backend.patch
 
 diff --git a/package/system/apk/Makefile b/package/system/apk/Makefile
 index 14f3a41a7f..786077f35d 100644
@@ -693,5 +694,5 @@ index 0000000000..60b9482ccb
 ++	wolfCrypt_Init();
 ++}
 -- 
-2.47.0
+2.54.0 (Apple Git-157)
 

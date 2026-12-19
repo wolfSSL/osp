@@ -1,24 +1,28 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrew Hutchings <andrew@wolfssl.com>
 Date: Tue, 27 Oct 2026 16:00:00 +0000
-Subject: [PATCH 5/8] ustream-ssl: add a native wolfSSL backend
+Subject: [PATCH 5/9] ustream-ssl: add a native wolfSSL backend
 
 The wolfSSL build of ustream-ssl reused the OpenSSL backend through
 wolfSSL's OpenSSL compatibility layer, the only reason the default image
 needed it; on a MIPS 24Kc the layer is about 440 KB of libwolfssl.
 
-Add a backend that only uses the native wolfSSL API. Host names are checked
-during the handshake and a mismatch clears valid_cn, leaving the decision
-to the application as the other backends do; chain verification failures
-fail the handshake and are reported through notify_verify_error, as the
-compat-based build did. libustream-wolfssl no longer needs anything beyond
+Add a backend that only uses the native wolfSSL API. Host names and IP
+addresses are checked during the handshake and a mismatch clears valid_cn,
+leaving the decision to the application as the other backends do. The
+expected name is set before the handshake starts, because the server
+certificate can arrive before the application sets the peer name. Chain
+verification failures fail the handshake and are reported through
+notify_verify_error, as the compat-based build did. A server that requires
+validation rejects clients without a valid certificate. libustream-wolfssl no longer needs anything beyond
 the default WOLFSSL_MINIMAL features.
 
 The backend is carried as a patch until it is merged in ustream-ssl.
 ---
- package/libs/ustream-ssl/Makefile                  |   2 +-
- .../100-ustream-wolfssl-add-native-backend.patch   | 569 +++++++++++++++++++++
- 2 files changed, 570 insertions(+), 1 deletion(-)
+ package/libs/ustream-ssl/Makefile             |   2 +-
+ ...0-ustream-wolfssl-add-native-backend.patch | 632 ++++++++++++++++++
+ 2 files changed, 633 insertions(+), 1 deletion(-)
+ create mode 100644 package/libs/ustream-ssl/patches/100-ustream-wolfssl-add-native-backend.patch
 
 diff --git a/package/libs/ustream-ssl/Makefile b/package/libs/ustream-ssl/Makefile
 index 07c4b23e81..34e1c0f84b 100644
@@ -35,10 +39,10 @@ index 07c4b23e81..34e1c0f84b 100644
  PKG_SOURCE_URL=$(PROJECT_GIT)/project/ustream-ssl.git
 diff --git a/package/libs/ustream-ssl/patches/100-ustream-wolfssl-add-native-backend.patch b/package/libs/ustream-ssl/patches/100-ustream-wolfssl-add-native-backend.patch
 new file mode 100644
-index 0000000000..ad12f16d39
+index 0000000000..4f97b3d84b
 --- /dev/null
 +++ b/package/libs/ustream-ssl/patches/100-ustream-wolfssl-add-native-backend.patch
-@@ -0,0 +1,569 @@
+@@ -0,0 +1,632 @@
 +From: Andrew Hutchings <andrew@wolfssl.com>
 +Subject: [PATCH] ustream-wolfssl: add a native wolfSSL backend
 +
@@ -48,9 +52,9 @@ index 0000000000..ad12f16d39
 +library (about 120 KB compressed).
 +
 +Add a backend that only uses the native wolfSSL API:
-+- host name checked during the handshake (wolfSSL_check_domain_name); a
-+  mismatch clears valid_cn and leaves the decision to the application,
-+  as with the other backends
++- host name or IP address checked during the handshake; a mismatch clears
++  valid_cn and leaves the decision to the application, as with the other
++  backends
 +- chain verification failures fail the handshake and are reported through
 +  notify_verify_error, as the wolfSSL build did before
 +- SNI, cipher lists, CA/cert/key loading and I/O through native calls
@@ -83,10 +87,10 @@ index 0000000000..ad12f16d39
 + #endif
 +diff --git a/ustream-wolfssl.c b/ustream-wolfssl.c
 +new file mode 100644
-+index 0000000..3d5e2fa
++index 0000000..030f0bb
 +--- /dev/null
 ++++ b/ustream-wolfssl.c
-+@@ -0,0 +1,457 @@
++@@ -0,0 +1,527 @@
 ++/*
 ++ * ustream-ssl - library for SSL over ustream
 ++ *
@@ -105,6 +109,9 @@ index 0000000000..ad12f16d39
 ++ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ++ */
 ++
+++#include <arpa/inet.h>
+++
+++#include <stdio.h>
 ++#include <stdlib.h>
 ++#include <string.h>
 ++
@@ -242,7 +249,8 @@ index 0000000000..ad12f16d39
 ++	if (preverify)
 ++		return 1;
 ++
-++	if (store->error == DOMAIN_NAME_MISMATCH && us) {
+++	if (us && !us->server && (store->error == DOMAIN_NAME_MISMATCH ||
+++				  store->error == IPADDR_MISMATCH)) {
 ++		us->valid_cn = false;
 ++		return 1;
 ++	}
@@ -265,12 +273,17 @@ index 0000000000..ad12f16d39
 ++	wolfSSL_SetIOWriteCtx(us->ssl, us->conn);
 ++}
 ++
+++/* Off by default for servers. When turned on, a client must present a valid
+++ * certificate: without the compatibility layer there is no way to tell
+++ * afterwards whether it sent one. */
 ++static void ustream_ssl_apply_verify(struct ustream_ssl_ctx *ctx)
 ++{
 ++	int mode = WOLFSSL_VERIFY_NONE;
 ++
-++	if (!ctx->server && ctx->require_validation)
+++	if (ctx->require_validation)
 ++		mode = WOLFSSL_VERIFY_PEER;
+++	if (ctx->require_validation && ctx->server)
+++		mode |= WOLFSSL_VERIFY_FAIL_IF_NO_PEER_CERT;
 ++
 ++	wolfSSL_CTX_set_verify(ctx->ctx, mode,
 ++			       mode == WOLFSSL_VERIFY_NONE ? NULL : verify_cb);
@@ -298,7 +311,7 @@ index 0000000000..ad12f16d39
 ++	}
 ++
 ++	ctx->server = server;
-++	ctx->require_validation = true;
+++	ctx->require_validation = !server;
 ++	ustream_ssl_apply_verify(ctx);
 ++
 ++	if (server) {
@@ -380,15 +393,75 @@ index 0000000000..ad12f16d39
 ++	wolfSSL_free(us->ssl);
 ++}
 ++
+++/* wolfSSL compares IP addresses as text, IPv6 in full upper case form. */
+++static bool ustream_ssl_ip_string(const char *name, char *buf, size_t len)
+++{
+++	unsigned char a[16];
+++
+++	if (inet_pton(AF_INET, name, a) == 1) {
+++		snprintf(buf, len, "%u.%u.%u.%u", a[0], a[1], a[2], a[3]);
+++		return true;
+++	}
+++
+++	if (inet_pton(AF_INET6, name, a) == 1) {
+++		snprintf(buf, len, "%02X%02X:%02X%02X:%02X%02X:%02X%02X:"
+++			 "%02X%02X:%02X%02X:%02X%02X:%02X%02X",
+++			 a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7],
+++			 a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
+++		return true;
+++	}
+++
+++	return false;
+++}
+++
+++/*
+++ * The name must be known before the server certificate is processed: wolfSSL
+++ * checks it there, and verify_cb() clears valid_cn on a mismatch. The
+++ * handshake already starts in ustream_ssl_init(), while applications set the
+++ * peer name after that, so start out with the server name they set up front.
+++ */
+++static void ustream_ssl_expect_name(struct ustream_ssl *us, const char *name)
+++{
+++	char ip[40];
+++	int ret;
+++
+++	if (ustream_ssl_ip_string(name, ip, sizeof(ip)))
+++		ret = wolfSSL_check_ip_address(us->ssl, ip);
+++	else
+++		ret = wolfSSL_check_domain_name(us->ssl, name);
+++
+++	us->valid_cn = ret == WOLFSSL_SUCCESS;
+++}
+++
+++__hidden void __ustream_ssl_set_server_name(struct ustream_ssl *us)
+++{
+++#ifdef HAVE_SNI
+++	char ip[40];
+++
+++	/* SNI is for host names only */
+++	if (!ustream_ssl_ip_string(us->server_name, ip, sizeof(ip)))
+++		wolfSSL_UseSNI(us->ssl, WOLFSSL_SNI_HOST_NAME, us->server_name,
+++			       strlen(us->server_name));
+++#endif
+++	if (!us->server)
+++		ustream_ssl_expect_name(us, us->server_name);
+++}
+++
 ++__hidden void __ustream_ssl_update_peer_cn(struct ustream_ssl *us)
 ++{
-++	/* Checked against the peer certificate during the handshake; verify_cb()
-++	 * clears valid_cn again on a mismatch. */
-++	if (wolfSSL_is_init_finished(us->ssl))
+++	/* Already being checked, or checked; keep the result. */
+++	if (us->server_name && !strcmp(us->server_name, us->peer_cn))
 ++		return;
 ++
-++	if (wolfSSL_check_domain_name(us->ssl, us->peer_cn) == WOLFSSL_SUCCESS)
-++		us->valid_cn = true;
+++	/* A cipher suite is set once the server has answered. Its certificate
+++	 * may have been processed by then, so a new name can no longer be
+++	 * checked and must not be reported as valid. */
+++	if (wolfSSL_get_current_cipher_suite(us->ssl)) {
+++		us->valid_cn = false;
+++		return;
+++	}
+++
+++	ustream_ssl_expect_name(us, us->peer_cn);
 ++}
 ++
 ++static void ustream_ssl_error(struct ustream_ssl *us, int ret)
@@ -436,6 +509,7 @@ index 0000000000..ad12f16d39
 ++	case ASN_PATHLEN_INV_E:
 ++	case ASN_SELF_SIGNED_E:
 ++	case DOMAIN_NAME_MISMATCH:
+++	case IPADDR_MISMATCH:
 ++		return true;
 ++	}
 ++
@@ -453,12 +527,12 @@ index 0000000000..ad12f16d39
 ++		r = wolfSSL_connect(us->ssl);
 ++
 ++	if (r == WOLFSSL_SUCCESS) {
-++		if (!us->server && ctx->require_validation) {
-++			us->valid_cert = true;
-++			us->valid_cn = us->valid_cn && us->peer_cn;
-++		} else {
+++		if (!ctx->require_validation)
 ++			us->valid_cn = false;
-++		}
+++		/* verify_cb() only sees the name error of a server certificate
+++		 * with other errors as well, so do not vouch for the chain. */
+++		us->valid_cert = ctx->require_validation &&
+++				 (us->server || us->valid_cn);
 ++		return U_SSL_OK;
 ++	}
 ++
@@ -468,7 +542,7 @@ index 0000000000..ad12f16d39
 ++
 ++	/* As before for wolfSSL: the handshake has failed, so no data can be
 ++	 * exchanged; let the application handle the verification failure. */
-++	if (!us->server && ustream_ssl_is_verify_error(r)) {
+++	if (ustream_ssl_is_verify_error(r)) {
 ++		us->valid_cn = false;
 ++		if (us->notify_verify_error)
 ++			us->notify_verify_error(us, r, wc_GetErrorString(r));
@@ -546,10 +620,10 @@ index 0000000000..ad12f16d39
 ++}
 +diff --git a/ustream-wolfssl.h b/ustream-wolfssl.h
 +new file mode 100644
-+index 0000000..19f6435
++index 0000000..4947b30
 +--- /dev/null
 ++++ b/ustream-wolfssl.h
-+@@ -0,0 +1,58 @@
++@@ -0,0 +1,51 @@
 ++/*
 ++ * ustream-ssl - library for SSL over ustream
 ++ *
@@ -591,6 +665,7 @@ index 0000000000..ad12f16d39
 ++};
 ++
 ++void *__ustream_ssl_session_new(struct ustream_ssl_ctx *ctx);
+++void __ustream_ssl_set_server_name(struct ustream_ssl *us);
 ++void __ustream_ssl_update_peer_cn(struct ustream_ssl *us);
 ++
 ++static inline char *__ustream_ssl_strerror(int error, char *buffer, int len)
@@ -599,15 +674,7 @@ index 0000000000..ad12f16d39
 ++	return buffer;
 ++}
 ++
-++static inline void __ustream_ssl_set_server_name(struct ustream_ssl *us)
-++{
-++#ifdef HAVE_SNI
-++	wolfSSL_UseSNI(us->ssl, WOLFSSL_SNI_HOST_NAME, us->server_name,
-++		       strlen(us->server_name));
-++#endif
-++}
-++
 ++#endif
 -- 
-2.47.0
+2.54.0 (Apple Git-157)
 
