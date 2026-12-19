@@ -24,7 +24,7 @@ apk-tools, hostap and LuCI.
 |---|---|
 | OpenWrt | `main` at `6b7ea6896a` (r37757, "iproute2: update to 7.3.0") |
 | LuCI feed | `4bfd110` |
-| packages feed | `f9faf3fc28` (not patched) |
+| packages feed | `f9faf3fc28` |
 | wolfSSL | 5.9.4, as packaged by OpenWrt |
 | ustream-ssl | `99f1c0d` (OpenWrt pin) |
 | apk-tools | 3.0.5, `b5a31c0` (OpenWrt pin) |
@@ -49,6 +49,15 @@ apk-tools, hostap and LuCI.
 `luci/` applies to the LuCI feed: adds `luci-ssl-wolfssl` and makes
 `luci-ssl` follow `USE_WOLFSSL`.
 
+`packages/` applies to the packages feed. These packages are not in the
+default image, but accept any TLS certificate when built with wolfSSL (see
+[Certificate checks in feed packages](#certificate-checks-in-feed-packages)):
+
+| Patch | Change |
+|---|---|
+| 0001 | rtty: update from 9.1.0 to 9.2.1 |
+| 0002 | lua-eco: update from 4.1.4 to 4.2.0 |
+
 The patches have no `Signed-off-by:`; add your own (`git am -s`) before
 submitting anything upstream.
 
@@ -59,9 +68,12 @@ git clone https://git.openwrt.org/openwrt/openwrt.git
 cd openwrt
 git checkout 6b7ea6896a
 git am /path/to/osp/openwrt/patches/*.patch
+sed -e '/^src-git luci /s/$/^4bfd1102236f7f737da4257ca7f6e56146fc80f6/' \
+    -e '/^src-git packages /s/$/^f9faf3fc2826ee55616ddffa59ecc170561d25a4/' \
+    feeds.conf.default > feeds.conf
 ./scripts/feeds update -a
-git -C feeds/luci checkout 4bfd110
 git -C feeds/luci apply /path/to/osp/openwrt/luci/*.patch
+git -C feeds/packages apply /path/to/osp/openwrt/packages/*.patch
 ./scripts/feeds install -a
 ```
 
@@ -75,7 +87,8 @@ CONFIG_PACKAGE_luci-ssl=y
 
 `USE_WOLFSSL` implies `WOLFSSL_MINIMAL`. Turn that off if you add packages
 that expect the full-featured wolfSSL library (most feed packages that use
-wolfSSL do not select the features they need yet).
+wolfSSL do not select the features they need yet). rtty is one of them: it
+uses `SSL_set_mode()`, which wolfSSL only has with `OPENSSL_ALL`.
 
 In an existing build tree, remove `tmp/` after applying the patches: OpenWrt
 does not regenerate its Kconfig when `scripts/target-metadata.pl` changes.
@@ -197,6 +210,34 @@ In QEMU (malta/be, 128 and 64 MB) and on a GL-AR300M16:
 - `USE_WOLFSSL` images match a hand-configured wolfSSL build; with the
   option off the package selection is identical to stock; per-device root
   filesystem builds use the wolfSSL variants.
+- rtty and lua-eco on wolfSSL (QEMU, full-featured library, TLS 1.2 and
+  1.3): wrong-name, wrong-address, untrusted, expired and self-signed
+  certificates are rejected before anything is sent.
+
+## Certificate checks in feed packages
+
+rtty up to 9.1.0 and lua-eco up to 4.1.4 connect with `SSL_VERIFY_NONE` and
+then ask `SSL_get_verify_result()` whether the certificate was good. OpenSSL
+still verifies the chain in that mode and reports the error. wolfSSL skips
+the verification and returns `X509_V_OK`, so built with wolfSSL they accept
+any certificate, and rtty sends its login token to whoever answers. With
+OpenSSL they only miss a wrong host name.
+
+| Version | In OpenWrt | Built with wolfSSL |
+|---|---|---|
+| rtty 8.1.5, 9.0.4, 9.1.0 | 24.10, 25.12, this base | accepts any certificate |
+| rtty 9.2.1 | `packages/` 0001 | rejects bad certificates |
+| lua-eco 3.14.0, 4.1.4 | 25.12, this base | accepts any certificate |
+| lua-eco 4.2.0 | `packages/` 0002 | rejects bad certificates |
+
+- The patches are for this base only; the release branches need their own.
+- rtty 9.2.1 also verifies the HTTPS devices it proxies to on the LAN. With
+  OpenSSL and wolfSSL, one with a self-signed certificate is only reachable
+  with the `insecure` option, which turns off the check of the rtty server
+  too.
+- Other feed packages with a wolfSSL build have not been checked. Any that
+  relies on `SSL_get_verify_result()` with `SSL_VERIFY_NONE` has the same
+  problem.
 
 ## Known limitations
 
@@ -222,6 +263,11 @@ In QEMU (malta/be, 128 and 64 MB) and on a GL-AR300M16:
 
 ## Notes for upstream
 
+- wolfSSL: `SSL_get_verify_result()` returns `X509_V_OK` after a handshake
+  with `SSL_VERIFY_NONE`, whatever the certificate, where OpenSSL returns
+  the error; the documentation says it means the certificate was verified.
+  Not patched here; see
+  [Certificate checks in feed packages](#certificate-checks-in-feed-packages).
 - wolfSSL: with `--disable-dh` (and no `WOLFSSL_SP_4096` / FFDHE 4096+),
   `SP_INT_BITS` is 3072, so 4096-bit RSA CA signatures fail to verify;
   `OPENSSL_EXTRA` hides this. Patch 0002 passes `--with-max-rsa-bits=4096`.
