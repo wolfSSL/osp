@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrew Hutchings <andrew@wolfssl.com>
 Date: Sat, 19 Dec 2026 09:59:51 +0000
-Subject: [PATCH 2/2] lua-eco: update to 4.2.0
+Subject: [PATCH 2/5] lua-eco: update to 4.2.0
 
 Up to 4.1.4 the TLS client did not check the server's host name with
 OpenSSL, and accepted any certificate at all with wolfSSL, for the same

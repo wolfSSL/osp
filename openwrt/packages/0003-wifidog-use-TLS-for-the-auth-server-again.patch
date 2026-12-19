@@ -1,0 +1,196 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Hutchings <andrew@wolfssl.com>
+Date: Sat, 19 Dec 2026 10:27:55 +0000
+Subject: [PATCH 3/5] wifidog: use TLS for the auth server again
+
+The switch from CyaSSL to wolfSSL renamed USE_CYASSL in configure and in
+simple_http.c only. The code that picks HTTPS still tested the old name,
+so wifidog-tls sent everything in plain HTTP whatever SSLAvailable said.
+
+Rename the rest, and make SSLPeerVerification work: ask for verification,
+which wolfSSL built for OpenSSL compatibility leaves off by default, check
+IP addresses, skip CAs the library cannot use, and do not keep a context
+that has no CAs.
+---
+ net/wifidog/Makefile                          |   2 +-
+ ...30-Use-TLS-for-the-auth-server-again.patch | 155 ++++++++++++++++++
+ 2 files changed, 156 insertions(+), 1 deletion(-)
+ create mode 100644 net/wifidog/patches/030-Use-TLS-for-the-auth-server-again.patch
+
+diff --git a/net/wifidog/Makefile b/net/wifidog/Makefile
+index d8febca82..a71514b89 100644
+--- a/net/wifidog/Makefile
++++ b/net/wifidog/Makefile
+@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=wifidog
+ PKG_VERSION:=1.3.0
+-PKG_RELEASE:=9
++PKG_RELEASE:=10
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL:=https://github.com/wifidog/wifidog-gateway
+diff --git a/net/wifidog/patches/030-Use-TLS-for-the-auth-server-again.patch b/net/wifidog/patches/030-Use-TLS-for-the-auth-server-again.patch
+new file mode 100644
+index 000000000..ec349e3dd
+--- /dev/null
++++ b/net/wifidog/patches/030-Use-TLS-for-the-auth-server-again.patch
+@@ -0,0 +1,155 @@
++--- a/src/centralserver.c
+++++ b/src/centralserver.c
++@@ -116,14 +116,14 @@
++     free(safe_token);
++ 
++     char *res;
++-#ifdef USE_CYASSL
+++#ifdef USE_WOLFSSL
++     if (auth_server->authserv_use_ssl) {
++         res = https_get(sockfd, buf, auth_server->authserv_hostname);
++     } else {
++         res = http_get(sockfd, buf);
++     }
++ #endif
++-#ifndef USE_CYASSL
+++#ifndef USE_WOLFSSL
++     res = http_get(sockfd, buf);
++ #endif
++     if (NULL == res) {
++@@ -297,7 +297,7 @@
++          * Connect to it
++          */
++         int port = 0;
++-#ifdef USE_CYASSL
+++#ifdef USE_WOLFSSL
++         if (auth_server->authserv_use_ssl) {
++             debug(LOG_DEBUG, "Level %d: Connecting to SSL auth server %s:%d", level, hostname,
++                   auth_server->authserv_ssl_port);
++@@ -308,7 +308,7 @@
++             port = htons(auth_server->authserv_http_port);
++         }
++ #endif
++-#ifndef USE_CYASSL
+++#ifndef USE_WOLFSSL
++         debug(LOG_DEBUG, "Level %d: Connecting to auth server %s:%d", level, hostname, auth_server->authserv_http_port);
++         port = htons(auth_server->authserv_http_port);
++ #endif
++--- a/src/conf.c
+++++ b/src/conf.c
++@@ -774,7 +774,7 @@
++                     break;
++                 case oSSLCertPath:
++                     config.ssl_certs = safe_strdup(p1);
++-#ifndef USE_CYASSL
+++#ifndef USE_WOLFSSL
++                     debug(LOG_WARNING, "SSLCertPath is set but not SSL compiled in. Ignoring!");
++ #endif
++                     break;
++@@ -785,13 +785,13 @@
++                             "The syntax is yes or no." , linenum, filename);
++                         exit(-1);
++                     }
++-#ifndef USE_CYASSL
+++#ifndef USE_WOLFSSL
++                     debug(LOG_WARNING, "SSLPeerVerification is set but no SSL compiled in. Ignoring!");
++ #endif
++                     break;
++                 case oSSLAllowedCipherList:
++                     config.ssl_cipher_list = safe_strdup(p1);
++-#ifndef USE_CYASSL
+++#ifndef USE_WOLFSSL
++                     debug(LOG_WARNING, "SSLAllowedCipherList is set but no SSL compiled in. Ignoring!");
++ #endif
++                     break;
++@@ -802,7 +802,7 @@
++                             "The syntax is yes or no." , linenum, filename);
++                         exit(-1);
++                     }
++-#ifndef USE_CYASSL
+++#ifndef USE_WOLFSSL
++                     debug(LOG_WARNING, "SSLUseSNI is set but no SSL compiled in. Ignoring!");
++ #else
++ #ifndef HAVE_SNI
++--- a/src/ping_thread.c
+++++ b/src/ping_thread.c
++@@ -171,14 +171,14 @@
++              VERSION, auth_server->authserv_hostname);
++ 
++     char *res;
++-#ifdef USE_CYASSL
+++#ifdef USE_WOLFSSL
++     if (auth_server->authserv_use_ssl) {
++         res = https_get(sockfd, request, auth_server->authserv_hostname);
++     } else {
++         res = http_get(sockfd, request);
++     }
++ #endif
++-#ifndef USE_CYASSL
+++#ifndef USE_WOLFSSL
++     res = http_get(sockfd, request);
++ #endif
++     if (NULL == res) {
++--- a/src/simple_http.c
+++++ b/src/simple_http.c
++@@ -192,10 +192,16 @@
++ #endif
++ 
++         if (config->ssl_verify) {
+++            /* wolfSSL built for OpenSSL compatibility verifies nothing unless
+++             * told to */
+++            wolfSSL_CTX_set_verify(wolfssl_ctx, SSL_VERIFY_PEER, NULL);
+++
++             /* Use trusted certs */
++             /* Note: WolfSSL requires that the certificates are named by their hash values */
++             debug(LOG_INFO, "Loading SSL certificates from %s", config->ssl_certs);
++-            err = wolfSSL_CTX_load_verify_locations(wolfssl_ctx, NULL, config->ssl_certs);
+++            /* Skip CAs this wolfSSL build cannot use, such as unsupported curves */
+++            err = wolfSSL_CTX_load_verify_locations_ex(wolfssl_ctx, NULL, config->ssl_certs,
+++                      WOLFSSL_LOAD_FLAG_IGNORE_ERR);
++             if (err != SSL_SUCCESS) {
++                 debug(LOG_ERR, "Could not load SSL certificates (error %d)", err);
++                 if (err == ASN_UNKNOWN_OID_E) {
++@@ -204,6 +210,9 @@
++                     debug(LOG_ERR, "Make sure that SSLCertPath points to the correct path in the config file");
++                     debug(LOG_ERR, "Or disable certificate loading with 'SSLPeerVerification No'.");
++                 }
+++                /* Start again next time rather than reuse it without CAs */
+++                wolfSSL_CTX_free(wolfssl_ctx);
+++                wolfssl_ctx = NULL;
++                 UNLOCK_WOLFSSL_CTX();
++                 return NULL;
++             }
++@@ -266,7 +275,18 @@
++         // Turn on domain name check
++         // Loading of CA certificates and verification of remote host name
++         // go hand in hand - one is useless without the other.
++-        wolfSSL_check_domain_name(ssl, hostname);
+++        // wolfSSL_check_domain_name() refuses IP addresses.
+++        struct in_addr addr;
+++        int err;
+++
+++        if (inet_pton(AF_INET, hostname, &addr) == 1)
+++            err = wolfSSL_check_ip_address(ssl, hostname);
+++        else
+++            err = wolfSSL_check_domain_name(ssl, hostname);
+++        if (err != SSL_SUCCESS) {
+++            debug(LOG_ERR, "Could not set the name to verify: %s", hostname);
+++            goto error;
+++        }
++     }
++     wolfSSL_set_fd(ssl, sockfd);
++ 
++--- a/src/simple_http.h
+++++ b/src/simple_http.h
++@@ -24,8 +24,8 @@
++ 
++ char *http_get(const int, const char *);
++ 
++-#ifdef USE_CYASSL
+++#ifdef USE_WOLFSSL
++ char *https_get(const int, const char *, const char *);
++-#endif                          /* defined(USE_CYASSL) */
+++#endif                          /* defined(USE_WOLFSSL) */
++ 
++ #endif                          /* defined(_SIMPLE_HTTP_H_) */
+-- 
+2.54.0 (Apple Git-157)
+

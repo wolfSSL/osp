@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Andrew Hutchings <andrew@wolfssl.com>
 Date: Sat, 19 Dec 2026 09:59:51 +0000
-Subject: [PATCH 1/2] rtty: update to 9.2.1
+Subject: [PATCH 1/5] rtty: update to 9.2.1
 
 Up to 9.1.0 the TLS client did not check the server's host name. Built
 with wolfSSL it accepted any certificate at all: it connected with

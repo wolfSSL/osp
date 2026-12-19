@@ -50,13 +50,17 @@ apk-tools, hostap and LuCI.
 `luci-ssl` follow `USE_WOLFSSL`.
 
 `packages/` applies to the packages feed. These packages are not in the
-default image, but accept any TLS certificate when built with wolfSSL (see
+default image, but built with wolfSSL they accept any TLS certificate, do not
+use TLS at all, or do not start (see
 [Certificate checks in feed packages](#certificate-checks-in-feed-packages)):
 
 | Patch | Change |
 |---|---|
 | 0001 | rtty: update from 9.1.0 to 9.2.1 |
 | 0002 | lua-eco: update from 4.1.4 to 4.2.0 |
+| 0003 | wifidog: use TLS for the auth server again, and check its certificate |
+| 0004 | coova-chilli: fix the configure option, so choosing wolfSSL no longer builds it without TLS |
+| 0005 | lighttpd: accept more than one client CA |
 
 The patches have no `Signed-off-by:`; add your own (`git am -s`) before
 submitting anything upstream.
@@ -88,7 +92,9 @@ CONFIG_PACKAGE_luci-ssl=y
 `USE_WOLFSSL` implies `WOLFSSL_MINIMAL`. Turn that off if you add packages
 that expect the full-featured wolfSSL library (most feed packages that use
 wolfSSL do not select the features they need yet). rtty is one of them: it
-uses `SSL_set_mode()`, which wolfSSL only has with `OPENSSL_ALL`.
+uses `SSL_set_mode()`, which wolfSSL only has with `OPENSSL_ALL`. curl,
+lighttpd, coova-chilli, libuhttpd, libuwsc and strongSwan's wolfssl plugin do
+not build with the minimal library either; wifidog does.
 
 In an existing build tree, remove `tmp/` after applying the patches: OpenWrt
 does not regenerate its Kconfig when `scripts/target-metadata.pl` changes.
@@ -213,6 +219,13 @@ In QEMU (malta/be, 128 and 64 MB) and on a GL-AR300M16:
 - rtty and lua-eco on wolfSSL (QEMU, full-featured library, TLS 1.2 and
   1.3): wrong-name, wrong-address, untrusted, expired and self-signed
   certificates are rejected before anything is sent.
+- wifidog with patch 0003 (QEMU, full and minimal library, TLS 1.2 and 1.3):
+  the same, with the packages built here.
+- Native builds on Linux, with OpenSSL as the control: curl (the same
+  certificates), lighttpd (client certificates), coova-chilli with patch 0004
+  (HTTPS login page) and wpa_supplicant (EAP-PEAP and EAP-TTLS: CA, domain,
+  subject alternative name and certificate hash checks). All bad certificates
+  are rejected.
 
 ## Certificate checks in feed packages
 
@@ -235,9 +248,34 @@ OpenSSL they only miss a wrong host name.
   OpenSSL and wolfSSL, one with a self-signed certificate is only reachable
   with the `insecure` option, which turns off the check of the rtty server
   too.
-- Other feed packages with a wolfSSL build have not been checked. Any that
-  relies on `SSL_get_verify_result()` with `SSL_VERIFY_NONE` has the same
-  problem.
+
+The other packages with a wolfSSL option (all in the packages feed):
+
+| Package | Built with wolfSSL |
+|---|---|
+| wifidog-tls 1.3.0 | sends everything for the auth server in plain HTTP, whatever `SSLAvailable` says; fixed by `packages/` 0003 |
+| coova-chilli 1.8 | built without any TLS; fixed by `packages/` 0004 |
+| lighttpd 1.4.85 | checks client certificates, but does not start if `ssl.verifyclient.ca-file` holds more than one CA; fixed by `packages/` 0005 |
+| curl 8.23.0 | rejects bad certificates |
+| libuwsc 3.3.5 | accepts any certificate, with every TLS library; not patched, dropped from the feed in January 2026 |
+| libuhttpd 3.14.2 | server only, never asks for a client certificate |
+| strongswan-mod-wolfssl | crypto only, strongSwan checks certificates itself (not tested) |
+| cache-domains-wolfssl | uses ustream-ssl |
+| openvpn-wolfssl | marked `@BROKEN`, cannot be selected |
+
+transmission, python3-curl, php8-pecl-http and uacme leave TLS to libcurl (not
+tested).
+
+- wifidog has the same patches, so the same problem, in 24.10 and 25.12. They
+  have coova-chilli 1.6 and 1.7, which still use the old option name.
+- wifidog also relied on wolfSSL verifying by default. The full-featured
+  library does not (see [Notes for upstream](#notes-for-upstream)), so
+  restoring TLS alone would have left it accepting any certificate.
+- lighttpd with wolfSSL forgets the client certificate when a session is
+  resumed: `SSL_CLIENT_VERIFY` is then `NONE`. Applications that need it have
+  to turn resumption off, with
+  `ssl.openssl.ssl-conf-cmd = ("Options" => "-SessionTicket")`.
+- `curl -k` with wolfSSL always reports 0 (verified) as `ssl_verify_result`.
 
 ## Known limitations
 
@@ -250,6 +288,8 @@ OpenSSL they only miss a wrong host name.
   `valid_cert` unset.
 - Devices with `uencrypt` in their default packages get the OpenSSL
   compatibility layer, which makes the library about 120 KB (xz) larger.
+- EAP over TLS 1.3, which wpa_supplicant leaves off by default, fails with
+  wolfSSL after the handshake ("Failed to decrypt Phase 2 data").
 - `WOLFSSL_LOW_RESOURCE` makes TLS handshakes about 5x slower on MIPS
   (likely `CURVE25519_SMALL`); not recommended as is.
 - 802.11r only tested in QEMU (needs two APs for a real client).
@@ -268,6 +308,11 @@ OpenSSL they only miss a wrong host name.
   the error; the documentation says it means the certificate was verified.
   Not patched here; see
   [Certificate checks in feed packages](#certificate-checks-in-feed-packages).
+- wolfSSL: options such as `--enable-stunnel` turn on
+  `OPENSSL_COMPATIBLE_DEFAULTS`, after which a client that never calls
+  `wolfSSL_CTX_set_verify()` verifies nothing, also through the native API.
+- wolfSSL: `wolfSSL_check_domain_name()` fails for an IP address. A caller
+  that ignores the result gets no name check.
 - wolfSSL: with `--disable-dh` (and no `WOLFSSL_SP_4096` / FFDHE 4096+),
   `SP_INT_BITS` is 3072, so 4096-bit RSA CA signatures fail to verify;
   `OPENSSL_EXTRA` hides this. Patch 0002 passes `--with-max-rsa-bits=4096`.
