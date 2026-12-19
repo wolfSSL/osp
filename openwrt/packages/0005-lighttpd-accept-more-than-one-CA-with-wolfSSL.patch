@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Hutchings <andrew@wolfssl.com>
+Date: Sat, 19 Dec 2026 10:27:56 +0000
+Subject: [PATCH 5/5] lighttpd: accept more than one CA with wolfSSL
+
+wolfSSL_sk_X509_NAME_push() now returns the number of names in the stack.
+mod_wolfssl took anything but 1 as an error, so lighttpd did not start if
+ssl.verifyclient.ca-file held more than one certificate.
+---
+ net/lighttpd/Makefile                         |  2 +-
+ ...-mod_wolfssl-accept-more-than-one-CA.patch | 40 +++++++++++++++++++
+ 2 files changed, 41 insertions(+), 1 deletion(-)
+ create mode 100644 net/lighttpd/patches/030-mod_wolfssl-accept-more-than-one-CA.patch
+
+diff --git a/net/lighttpd/Makefile b/net/lighttpd/Makefile
+index 12e615407..6342557f0 100644
+--- a/net/lighttpd/Makefile
++++ b/net/lighttpd/Makefile
+@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=lighttpd
+ PKG_VERSION:=1.4.85
+-PKG_RELEASE:=1
++PKG_RELEASE:=2
+ # release candidate ~rcX testing; remove for release
+ #PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
+ 
+diff --git a/net/lighttpd/patches/030-mod_wolfssl-accept-more-than-one-CA.patch b/net/lighttpd/patches/030-mod_wolfssl-accept-more-than-one-CA.patch
+new file mode 100644
+index 000000000..e22afc74f
+--- /dev/null
++++ b/net/lighttpd/patches/030-mod_wolfssl-accept-more-than-one-CA.patch
+@@ -0,0 +1,40 @@
++--- a/src/mod_wolfssl.c
+++++ b/src/mod_wolfssl.c
++@@ -1038,7 +1038,8 @@
++     }
++ 
++     /* wolfSSL_sk_X509_NAME_push prior to version 4.8.0 returned 0 on success.
++-     * The return value was changed to WOLFSSL_SUCCESS (not 0) from 4.8.0. */
+++     * The return value was changed to WOLFSSL_SUCCESS (not 0) from 4.8.0,
+++     * and later to the number of names in the stack. */
++     const int x = wolfSSL_lib_version_hex() < 0x04008000 ? 0 : WOLFSSL_SUCCESS;
++     for (int i = 0; NULL != certs[i]; ++i) {
++         WOLFSSL_X509 *ca =
++@@ -1048,7 +1049,7 @@
++         WOLFSSL_X509_NAME *subj = NULL;
++         if (NULL == ca
++             || NULL == (subj = wolfSSL_X509_get_subject_name(ca))
++-            || x != wolfSSL_sk_X509_NAME_push(canames,
+++            || x > wolfSSL_sk_X509_NAME_push(canames,
++                                               wolfSSL_X509_NAME_dup(subj))) {
++             log_error(errh, __FILE__, __LINE__,
++               "SSL: couldn't read X509 certificates from '%s'",
++@@ -1094,7 +1095,8 @@
++     }
++ 
++     /* wolfSSL_sk_X509_NAME_push prior to version 4.8.0 returned 0 on success.
++-     * The return value was changed to WOLFSSL_SUCCESS (not 0) from 4.8.0. */
+++     * The return value was changed to WOLFSSL_SUCCESS (not 0) from 4.8.0,
+++     * and later to the number of names in the stack. */
++     const int x = wolfSSL_lib_version_hex() < 0x04008000 ? 0 : WOLFSSL_SUCCESS;
++     for (int i = 0; NULL != certs[i]; ++i) {
++         WOLFSSL_X509 *ca =
++@@ -1104,7 +1106,7 @@
++         WOLFSSL_X509_NAME *subj = NULL;
++         if (NULL == ca || !wolfSSL_X509_STORE_add_cert(castore, ca)
++             || NULL == (subj = wolfSSL_X509_get_subject_name(ca))
++-            || x != wolfSSL_sk_X509_NAME_push(canames,
+++            || x > wolfSSL_sk_X509_NAME_push(canames,
++                                               wolfSSL_X509_NAME_dup(subj))) {
++             log_error(errh, __FILE__, __LINE__,
++               "SSL: couldn't read X509 certificates from '%s'",
+-- 
+2.54.0 (Apple Git-157)
+

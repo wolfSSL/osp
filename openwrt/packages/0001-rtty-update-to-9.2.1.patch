@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Hutchings <andrew@wolfssl.com>
+Date: Sat, 19 Dec 2026 09:59:51 +0000
+Subject: [PATCH 1/5] rtty: update to 9.2.1
+
+Up to 9.1.0 the TLS client did not check the server's host name. Built
+with wolfSSL it accepted any certificate at all: it connected with
+SSL_VERIFY_NONE and relied on SSL_get_verify_result(), which wolfSSL only
+sets when verification is on. 9.2.0 turns verification on and checks the
+name.
+
+The same setting now applies to the HTTPS proxy for devices on the LAN, so
+with OpenSSL and wolfSSL a device with a self-signed certificate is only
+reachable with the "insecure" option.
+---
+ utils/rtty/Makefile | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/utils/rtty/Makefile b/utils/rtty/Makefile
+index 662ba29c1..4f8a86db4 100644
+--- a/utils/rtty/Makefile
++++ b/utils/rtty/Makefile
+@@ -8,12 +8,12 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=rtty
+-PKG_VERSION:=9.1.0
++PKG_VERSION:=9.2.1
+ PKG_RELEASE:=1
+ 
+ PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
+ PKG_SOURCE_URL=https://github.com/zhaojh329/rtty/releases/download/v$(PKG_VERSION)
+-PKG_HASH:=9ba3deeda738dc35cf43982b384d2342688acbe1cf72d8485bebdd73d232b129
++PKG_HASH:=3764ec2537a5ae2b3a93853dda13fc20b0c0a57184cac30ed2ac1317312c3e2a
+ 
+ PKG_MAINTAINER:=Jianhui Zhao <zhaojh329@gmail.com>
+ PKG_LICENSE:=MIT
+-- 
+2.54.0 (Apple Git-157)
+

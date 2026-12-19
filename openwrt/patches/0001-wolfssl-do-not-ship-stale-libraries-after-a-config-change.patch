@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Hutchings <andrew@wolfssl.com>
+Date: Tue, 27 Oct 2026 16:00:00 +0000
+Subject: [PATCH 1/9] wolfssl: do not ship stale libraries after a config
+ change
+
+The library file name carries the ABI version, which is derived from the
+package configuration. Rebuilding with different options in an existing
+tree left the old libwolfssl.so.<abi> in the install directory, and the
+package then shipped both. Clear the install directory before installing.
+---
+ package/libs/wolfssl/Makefile | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/package/libs/wolfssl/Makefile b/package/libs/wolfssl/Makefile
+index 058de8a976..ea7ccf52f6 100644
+--- a/package/libs/wolfssl/Makefile
++++ b/package/libs/wolfssl/Makefile
+@@ -206,6 +206,13 @@ CONFIGURE_ARGS += \
+ 	--enable-wpas --enable-fortress --enable-fastmath
+ endif
+ 
++# The library file name carries the ABI version, which changes with the
++# configuration; start clean so a rebuild does not also ship the old one.
++define Build/Install
++	rm -rf $(PKG_INSTALL_DIR)
++	$(call Build/Install/Default)
++endef
++
+ define Build/InstallDev
+ 	$(INSTALL_DIR) $(1)/usr/include $(1)/usr/lib/pkgconfig
+ 	$(CP) $(PKG_INSTALL_DIR)/usr/include/* $(1)/usr/include/
+-- 
+2.54.0 (Apple Git-157)
+

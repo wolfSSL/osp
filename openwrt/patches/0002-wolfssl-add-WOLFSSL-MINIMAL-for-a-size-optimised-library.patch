@@ -1,0 +1,251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Hutchings <andrew@wolfssl.com>
+Date: Tue, 27 Oct 2026 16:00:00 +0000
+Subject: [PATCH 2/9] wolfssl: add WOLFSSL_MINIMAL for a size-optimised library
+
+The library is built with the OpenSSL compatibility layer, stunnel,
+lighty and OpenVPN support and fastmath with FP_MAX_BITS=8192 so that any
+package can link against it. On a MIPS 24Kc that is 1,429,756 bytes.
+
+Add an opt-in WOLFSSL_MINIMAL option. With it, only features that selected
+packages ask for are built: the compatibility layer, key generation and the
+crypto used by hostapd without EAP become hidden options for packages to
+select, the existing feature options default to off, and features no
+OpenWrt package needs in this mode (DES3, PKCS#12, ML-KEM, SHA-3, old TLS)
+are turned off. sp-math-all is used instead of fastmath, and the RSA limit
+is set to 4096 bits explicitly, because without DH wolfSSL otherwise sizes
+its bignums for 3072-bit RSA and 4096-bit root CAs fail to verify. SAN
+support includes IP addresses, as the full-featured library does.
+
+Also add WOLFSSL_LOW_RESOURCE and WOLFSSL_HAS_ERRORSTRINGS for further
+trimming. With WOLFSSL_MINIMAL off the build is unchanged (same options.h
+and library size).
+---
+ package/libs/wolfssl/Config.in | 64 +++++++++++++++++++++++++++++-----
+ package/libs/wolfssl/Makefile  | 59 ++++++++++++++++++++++++++-----
+ 2 files changed, 105 insertions(+), 18 deletions(-)
+
+diff --git a/package/libs/wolfssl/Config.in b/package/libs/wolfssl/Config.in
+index 7c154ccb31..4fdb912fc3 100644
+--- a/package/libs/wolfssl/Config.in
++++ b/package/libs/wolfssl/Config.in
+@@ -1,8 +1,37 @@
+ menu "wolfSSL Library Configuration"
+ 
++config WOLFSSL_MINIMAL
++	bool "Only build the features selected packages need"
++	default n
++	help
++	  Build a size-optimised library. The OpenSSL compatibility layer and
++	  the stunnel/lighty/OpenVPN application support are left out unless
++	  a package selects them, and the options below default to off unless
++	  noted. Packages that use wolfSSL must select the features they need.
++
++	  Leave this off to keep the full-featured library that every package
++	  can link against.
++
++config WOLFSSL_LOW_RESOURCE
++	bool "Optimise for size and memory over speed"
++	depends on WOLFSSL_MINIMAL
++	default n
++	help
++	  Use wolfSSL's low resource settings: smaller AES, GCM and SHA code,
++	  lower memory RSA and certificate verification, no session cache.
++	  Slower, but smaller and uses less RAM.
++
++config WOLFSSL_HAS_ERRORSTRINGS
++	bool "Include error strings"
++	depends on WOLFSSL_MINIMAL
++	default y
++	help
++	  Human-readable error messages. Without them, errors are logged as
++	  numbers only.
++
+ config WOLFSSL_HAS_AES_CCM
+ 	bool "Include AES-CCM support"
+-	default y
++	default y if !WOLFSSL_MINIMAL
+ 
+ config WOLFSSL_HAS_CHACHA_POLY
+ 	bool "Include ChaCha20-Poly1305 cipher suite support"
+@@ -10,19 +39,19 @@ config WOLFSSL_HAS_CHACHA_POLY
+ 
+ config WOLFSSL_HAS_DH
+ 	bool "Include DH (Diffie-Hellman) support"
+-	default y
++	default y if !WOLFSSL_MINIMAL
+ 
+ config WOLFSSL_HAS_ARC4
+ 	bool "Include ARC4 support"
+-	default y
++	default y if !WOLFSSL_MINIMAL
+ 
+ config WOLFSSL_HAS_CERTGEN
+ 	bool "Include certificate generation support"
+-	default y
++	default y if !WOLFSSL_MINIMAL
+ 
+ config WOLFSSL_HAS_TLSV10
+ 	bool "Include TLS 1.0 support"
+-	default y
++	default y if !WOLFSSL_MINIMAL
+ 
+ config WOLFSSL_HAS_TLSV13
+ 	bool "Include TLS 1.3 support"
+@@ -30,7 +59,7 @@ config WOLFSSL_HAS_TLSV13
+ 
+ config WOLFSSL_HAS_SESSION_TICKET
+ 	bool "Include session ticket support"
+-	default y
++	default y if !WOLFSSL_MINIMAL
+ 
+ config WOLFSSL_HAS_DTLS
+ 	bool "Include DTLS support"
+@@ -38,7 +67,7 @@ config WOLFSSL_HAS_DTLS
+ 
+ config WOLFSSL_HAS_OCSP
+ 	bool "Include OSCP stapling support"
+-	default y
++	default y if !WOLFSSL_MINIMAL
+ 
+ config WOLFSSL_HAS_WPAS
+ 	bool "Include wpa_supplicant support"
+@@ -46,7 +75,9 @@ config WOLFSSL_HAS_WPAS
+ 	select WOLFSSL_HAS_DH
+ 	select WOLFSSL_HAS_OCSP
+ 	select WOLFSSL_HAS_SESSION_TICKET
+-	default y
++	select WOLFSSL_HAS_WPA_BASIC
++	select WOLFSSL_HAS_OPENSSL_EXTRA
++	default y if !WOLFSSL_MINIMAL
+ 
+ config WOLFSSL_HAS_ECC25519
+ 	bool "Include ECC Curve 25519 support"
+@@ -57,12 +88,27 @@ config WOLFSSL_HAS_ECC448
+ 
+ config WOLFSSL_HAS_OPENVPN
+ 	bool "Include OpenVPN support"
+-	default y
++	default y if !WOLFSSL_MINIMAL
+ 
+ config WOLFSSL_ALT_NAMES
+ 	bool "Include SAN (Subject Alternative Name) support"
+ 	default y
+ 
++# Selected by packages when WOLFSSL_MINIMAL is set; always present otherwise.
++
++config WOLFSSL_HAS_OPENSSL_EXTRA
++	bool
++
++config WOLFSSL_HAS_KEYGEN
++	bool
++
++config WOLFSSL_HAS_WPA_BASIC
++	bool
++	help
++	  Crypto used by hostapd/wpa_supplicant without EAP: public bignum and
++	  ECC point APIs and compressed points (SAE, OWE), AES key wrap and
++	  CMAC (802.11r/w), PBKDF2 (WPA-PSK), MD5 (WPA1/TKIP).
++
+ config WOLFSSL_HAS_DEVCRYPTO
+ 	bool
+ 
+diff --git a/package/libs/wolfssl/Makefile b/package/libs/wolfssl/Makefile
+index ea7ccf52f6..5983976084 100644
+--- a/package/libs/wolfssl/Makefile
++++ b/package/libs/wolfssl/Makefile
+@@ -41,7 +41,13 @@ PKG_CONFIG_DEPENDS:=\
+ 	CONFIG_WOLFSSL_HAS_SESSION_TICKET \
+ 	CONFIG_WOLFSSL_HAS_TLSV10 \
+ 	CONFIG_WOLFSSL_HAS_TLSV13 \
+-	CONFIG_WOLFSSL_HAS_WPAS
++	CONFIG_WOLFSSL_HAS_WPAS \
++	CONFIG_WOLFSSL_MINIMAL \
++	CONFIG_WOLFSSL_LOW_RESOURCE \
++	CONFIG_WOLFSSL_HAS_ERRORSTRINGS \
++	CONFIG_WOLFSSL_HAS_OPENSSL_EXTRA \
++	CONFIG_WOLFSSL_HAS_KEYGEN \
++	CONFIG_WOLFSSL_HAS_WPA_BASIC
+ 
+ PKG_ABI_VERSION:=$(PKG_VERSION).$(call version_abbrev,$(call confvar,$(PKG_CONFIG_DEPENDS)))
+ 
+@@ -123,17 +129,11 @@ endef
+ TARGET_CFLAGS += \
+ 	$(FPIC) \
+ 	-fomit-frame-pointer \
+-	-DFP_MAX_BITS=8192 \
+ 	$(if $(CONFIG_WOLFSSL_ALT_NAMES),-DWOLFSSL_ALT_NAMES)
+ 
+-# --enable-stunnel needed for OpenSSL API compatibility bits
+ CONFIGURE_ARGS += \
+ 	--enable-reproducible-build \
+-	--enable-lighty \
+-	--enable-opensslall \
+-	--enable-opensslextra \
+ 	--enable-sni \
+-	--enable-stunnel \
+ 	--enable-altcertchains \
+ 	--$(if $(CONFIG_PACKAGE_libwolfssl-benchmark),enable,disable)-crypttests \
+ 	--disable-examples \
+@@ -153,6 +153,45 @@ CONFIGURE_ARGS += \
+ 	--$(if $(CONFIG_WOLFSSL_HAS_ECC448),enable,disable)-curve448 \
+ 	--$(if $(CONFIG_WOLFSSL_HAS_OPENVPN),enable,disable)-openvpn
+ 
++ifdef CONFIG_WOLFSSL_MINIMAL
++# Only what selected packages ask for. Features wolfSSL enables by default
++# that no OpenWrt package needs in this mode are turned off.
++CONFIGURE_ARGS += \
++	--$(if $(CONFIG_WOLFSSL_HAS_OPENSSL_EXTRA),enable,disable)-opensslextra \
++	--$(if $(CONFIG_WOLFSSL_HAS_KEYGEN),enable,disable)-keygen \
++	--$(if $(CONFIG_WOLFSSL_HAS_CERTGEN),enable,disable)-certext \
++	--$(if $(CONFIG_WOLFSSL_HAS_TLSV10),enable,disable)-oldtls \
++	--$(if $(CONFIG_WOLFSSL_HAS_ERRORSTRINGS),enable,disable)-errorstrings \
++	--$(if $(CONFIG_WOLFSSL_ALT_NAMES),enable,disable)-ip-alt-name \
++	--$(if $(CONFIG_WOLFSSL_LOW_RESOURCE),enable,disable)-lowresource \
++	--$(if $(CONFIG_WOLFSSL_HAS_WPAS),enable,disable)-des3 \
++	--$(if $(CONFIG_WOLFSSL_HAS_WPAS),enable,disable)-pkcs12 \
++	--disable-mlkem \
++	--disable-sha3 \
++	--with-max-rsa-bits=4096
++
++# Without DH, wolfSSL sizes its bignums for 3072-bit RSA at most, and 4096-bit
++# RSA root CAs (ISRG Root X1 and others) then fail signature verification, so
++# the RSA limit above is set explicitly.
++
++# hostapd/wpa_supplicant without EAP. PBKDF2 (WPA-PSK passphrases) and MD5
++# (HMAC-MD5 for WPA1/TKIP) are otherwise only turned on as a side effect of
++# other wolfSSL options; OWE exchanges compressed ECC points.
++ifdef CONFIG_WOLFSSL_HAS_WPA_BASIC
++CONFIGURE_ARGS += --enable-aeskeywrap --enable-cmac --enable-md5 --enable-compkey \
++	--enable-pwdbased
++TARGET_CFLAGS += -DWOLFSSL_PUBLIC_MP -DWOLFSSL_PUBLIC_ECC_ADD_DBL
++endif
++else
++# --enable-stunnel needed for OpenSSL API compatibility bits
++CONFIGURE_ARGS += \
++	--enable-lighty \
++	--enable-opensslall \
++	--enable-opensslextra \
++	--enable-stunnel
++TARGET_CFLAGS += -DFP_MAX_BITS=8192
++endif
++
+ define Package/libwolfsslcpu-crypto/preinst-aarch64
+ #!/bin/sh
+ exec >&2
+@@ -202,8 +241,10 @@ CONFIGURE_ARGS += \
+ endif
+ 
+ ifeq ($(CONFIG_WOLFSSL_HAS_WPAS),y)
+-CONFIGURE_ARGS += \
+-	--enable-wpas --enable-fortress --enable-fastmath
++CONFIGURE_ARGS += --enable-wpas
++ifndef CONFIG_WOLFSSL_MINIMAL
++CONFIGURE_ARGS += --enable-fortress --enable-fastmath
++endif
+ endif
+ 
+ # The library file name carries the ABI version, which changes with the
+-- 
+2.54.0 (Apple Git-157)
+
