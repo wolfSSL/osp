@@ -1,0 +1,697 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Hutchings <andrew@wolfssl.com>
+Date: Tue, 27 Oct 2026 16:00:00 +0000
+Subject: [PATCH 6/8] apk: add a wolfSSL crypto backend
+
+Add an apk-wolfssl variant built with a new crypto_wolfssl.c backend that
+uses the native wolfCrypt API: SHA-1/256/512 digests, RSA and ECDSA keys in
+PEM or DER, key ids computed over the same public key encoding as the
+OpenSSL and mbedTLS backends, PKCS#1 v1.5 and ECDSA signatures.
+
+apk-mbedtls yields to apk-wolfssl when that is selected, as libustream and
+wpad variants do. The backend is carried as a patch until it is merged in
+apk-tools.
+---
+ package/system/apk/Makefile                        |  15 +-
+ .../patches/0200-crypto-add-wolfSSL-backend.patch  | 615 +++++++++++++++++++++
+ 2 files changed, 628 insertions(+), 2 deletions(-)
+
+diff --git a/package/system/apk/Makefile b/package/system/apk/Makefile
+index 14f3a41a7f..786077f35d 100644
+--- a/package/system/apk/Makefile
++++ b/package/system/apk/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=apk
+-PKG_RELEASE:=4
++PKG_RELEASE:=5
+ 
+ PKG_SOURCE_URL=https://gitlab.alpinelinux.org/alpine/apk-tools.git
+ PKG_SOURCE_PROTO:=git
+@@ -38,7 +38,7 @@ define Package/apk-mbedtls
+   DEFAULT:=y if USE_APK
+   VARIANT:=mbedtls
+   DEFAULT_VARIANT:=1
+-  CONFLICTS:=apk-openssl
++  CONFLICTS:=apk-openssl apk-wolfssl
+ endef
+ 
+ define Package/apk-openssl
+@@ -48,6 +48,14 @@ define Package/apk-openssl
+   VARIANT:=openssl
+ endef
+ 
++define Package/apk-wolfssl
++  $(Package/apk/default)
++  TITLE += (wolfssl)
++  DEPENDS +=+libwolfssl
++  VARIANT:=wolfssl
++  CONFLICTS:=apk-openssl
++endef
++
+ MESON_HOST_VARS+=VERSION=$(PKG_VERSION)
+ MESON_VARS+=VERSION=$(PKG_VERSION)
+ 
+@@ -77,6 +85,7 @@ endef
+ 
+ Package/apk-mbedtls/conffiles = $(Package/apk/conffiles)
+ Package/apk-openssl/conffiles = $(Package/apk/conffiles)
++Package/apk-wolfssl/conffiles = $(Package/apk/conffiles)
+ 
+ define Package/apk/default/install
+ 	$(INSTALL_DIR) $(1)/lib/apk/db
+@@ -90,7 +99,9 @@ endef
+ 
+ Package/apk-mbedtls/install = $(Package/apk/default/install)
+ Package/apk-openssl/install = $(Package/apk/default/install)
++Package/apk-wolfssl/install = $(Package/apk/default/install)
+ 
+ $(eval $(call BuildPackage,apk-mbedtls))
+ $(eval $(call BuildPackage,apk-openssl))
++$(eval $(call BuildPackage,apk-wolfssl))
+ $(eval $(call HostBuild))
+diff --git a/package/system/apk/patches/0200-crypto-add-wolfSSL-backend.patch b/package/system/apk/patches/0200-crypto-add-wolfSSL-backend.patch
+new file mode 100644
+index 0000000000..60b9482ccb
+--- /dev/null
++++ b/package/system/apk/patches/0200-crypto-add-wolfSSL-backend.patch
+@@ -0,0 +1,615 @@
++From: Andrew Hutchings <andrew@wolfssl.com>
++Subject: [PATCH] crypto: add wolfSSL backend
++
++Add crypto_wolfssl.c, selected with -Dcrypto_backend=wolfssl, using the
++native wolfCrypt API:
++- digests (SHA-1, SHA-256, SHA-256/160, SHA-512) through wc_Hash*
++- RSA and ECDSA keys, PEM or DER, public (SPKI or PKCS#1) and private
++  (PKCS#1, SEC1 or PKCS#8)
++- key ids computed over the same public key encoding as the OpenSSL and
++  mbedTLS backends (PKCS#1 RSAPublicKey, uncompressed EC point)
++- PKCS#1 v1.5 and ECDSA (DER) signatures, deterministic ECDSA when wolfSSL
++  supports it
++
++diff --git a/meson.build b/meson.build
++index c098c11..90447de 100644
++--- a/meson.build
+++++ b/meson.build
++@@ -28,6 +28,8 @@ if get_option('crypto_backend') == 'openssl'
++ 	crypto_dep = dependency('openssl')
++ elif get_option('crypto_backend') == 'mbedtls'
++ 	crypto_dep = [ dependency('mbedtls'), dependency('mbedcrypto') ]
+++elif get_option('crypto_backend') == 'wolfssl'
+++	crypto_dep = dependency('wolfssl')
++ endif
++ 
++ apk_deps = [ crypto_dep, zlib_dep, libzstd_dep ]
++diff --git a/meson_options.txt b/meson_options.txt
++index 6341145..1c4688d 100644
++--- a/meson_options.txt
+++++ b/meson_options.txt
++@@ -1,6 +1,6 @@
++ option('arch', description: 'Specify a custom arch', type: 'string')
++ option('arch_prefix', description: 'Define a custom arch prefix for default arch', type: 'string')
++-option('crypto_backend', description: 'Crypto backend', type: 'combo', choices: ['openssl', 'mbedtls'], value: 'openssl')
+++option('crypto_backend', description: 'Crypto backend', type: 'combo', choices: ['openssl', 'mbedtls', 'wolfssl'], value: 'openssl')
++ option('compressed-help', description: 'Compress help database', type: 'boolean', value: true, deprecated: true)
++ option('docs', description: 'Build manpages with scdoc', type: 'feature', value: 'auto')
++ option('help', description: 'Build help into apk binaries, needs lua', type: 'feature', value: 'auto')
++diff --git a/src/crypto_wolfssl.c b/src/crypto_wolfssl.c
++new file mode 100644
++index 0000000..34c2832
++--- /dev/null
+++++ b/src/crypto_wolfssl.c
++@@ -0,0 +1,571 @@
+++/* crypto_wolfssl.c - Alpine Package Keeper (APK)
+++ *
+++ * Copyright (C) 2026 wolfSSL Inc.
+++ * All rights reserved.
+++ *
+++ * SPDX-License-Identifier: GPL-2.0-only
+++ */
+++
+++#include <assert.h>
+++#include <errno.h>
+++#include <fcntl.h>
+++#include <stdlib.h>
+++#include <string.h>
+++#include <sys/stat.h>
+++#include <unistd.h>
+++
+++#include <wolfssl/options.h>
+++#include <wolfssl/wolfcrypt/asn_public.h>
+++#include <wolfssl/wolfcrypt/ecc.h>
+++#include <wolfssl/wolfcrypt/error-crypt.h>
+++#include <wolfssl/wolfcrypt/hash.h>
+++#include <wolfssl/wolfcrypt/random.h>
+++#include <wolfssl/wolfcrypt/rsa.h>
+++#include <wolfssl/wolfcrypt/wc_port.h>
+++
+++#include "apk_crypto.h"
+++
+++#ifndef RSA_MAX_SIZE
+++#define RSA_MAX_SIZE			4096
+++#endif
+++
+++/* sane limit for keyfiles with PEM, long keys and maybe comments */
+++#define APK_KEYFILE_MAX_LENGTH		64000
+++/* DigestInfo for the largest digest: SEQUENCE, AlgorithmIdentifier, OCTET STRING */
+++#define APK_DIGEST_INFO_MAX_LENGTH	(32 + APK_DIGEST_LENGTH_MAX)
+++/* RSAPublicKey for the largest modulus and exponent */
+++#define APK_RSA_PUB_MAX_LENGTH		(2 * (RSA_MAX_SIZE / 8) + 16)
+++
+++enum apk_wolf_key_type {
+++	APK_WOLF_KEY_NONE,
+++	APK_WOLF_KEY_RSA,
+++	APK_WOLF_KEY_ECC,
+++};
+++
+++struct apk_wolf_digest {
+++	struct apk_pkey *sigver_key;
+++	enum wc_HashType type;
+++	wc_HashAlg hash;
+++};
+++
+++struct apk_wolf_pkey {
+++	enum apk_wolf_key_type type;
+++	union {
+++		RsaKey rsa;
+++		ecc_key ecc;
+++	} key;
+++};
+++
+++static struct apk_wolf_digest *wolf_digest(struct apk_digest_ctx *dctx) { return dctx->priv; };
+++static struct apk_wolf_pkey *wolf_pkey(struct apk_pkey *pkey) { return pkey->priv; };
+++
+++static enum wc_HashType apk_digest_alg_to_wolf(uint8_t alg)
+++{
+++	switch (alg) {
+++	case APK_DIGEST_NONE:	return WC_HASH_TYPE_NONE;
+++	case APK_DIGEST_SHA1:	return WC_HASH_TYPE_SHA;
+++	case APK_DIGEST_SHA256_160:
+++	case APK_DIGEST_SHA256:	return WC_HASH_TYPE_SHA256;
+++	case APK_DIGEST_SHA512:	return WC_HASH_TYPE_SHA512;
+++	default:
+++		assert(!"valid alg");
+++		return WC_HASH_TYPE_NONE;
+++	}
+++}
+++
+++int apk_digest_calc(struct apk_digest *d, uint8_t alg, const void *ptr, size_t sz)
+++{
+++	enum wc_HashType type = apk_digest_alg_to_wolf(alg);
+++
+++	if (sz > UINT32_MAX ||
+++	    wc_Hash(type, ptr, (word32)sz, d->data, wc_HashGetDigestSize(type)))
+++		return -APKE_CRYPTO_ERROR;
+++
+++	apk_digest_set(d, alg);
+++	return 0;
+++}
+++
+++int apk_digest_ctx_init(struct apk_digest_ctx *dctx, uint8_t alg)
+++{
+++	struct apk_wolf_digest *wd;
+++
+++	dctx->alg = alg;
+++	dctx->priv = wd = calloc(1, sizeof *wd);
+++	if (!dctx->priv) return -ENOMEM;
+++
+++	wd->type = apk_digest_alg_to_wolf(alg);
+++	if (alg == APK_DIGEST_NONE) return 0;
+++	if (wc_HashInit(&wd->hash, wd->type)) return -APKE_CRYPTO_ERROR;
+++
+++	return 0;
+++}
+++
+++int apk_digest_ctx_reset(struct apk_digest_ctx *dctx)
+++{
+++	struct apk_wolf_digest *wd = wolf_digest(dctx);
+++
+++	if (dctx->alg == APK_DIGEST_NONE) return 0;
+++	wc_HashFree(&wd->hash, wd->type);
+++	if (wc_HashInit(&wd->hash, wd->type)) return -APKE_CRYPTO_ERROR;
+++	return 0;
+++}
+++
+++int apk_digest_ctx_reset_alg(struct apk_digest_ctx *dctx, uint8_t alg)
+++{
+++	struct apk_wolf_digest *wd = wolf_digest(dctx);
+++
+++	assert(alg != APK_DIGEST_NONE);
+++
+++	if (wd->type != WC_HASH_TYPE_NONE)
+++		wc_HashFree(&wd->hash, wd->type);
+++	dctx->alg = alg;
+++	wd->type = apk_digest_alg_to_wolf(alg);
+++	wd->sigver_key = NULL;
+++	if (wc_HashInit(&wd->hash, wd->type)) return -APKE_CRYPTO_ERROR;
+++
+++	return 0;
+++}
+++
+++void apk_digest_ctx_free(struct apk_digest_ctx *dctx)
+++{
+++	struct apk_wolf_digest *wd = wolf_digest(dctx);
+++
+++	if (wd != NULL) {
+++		if (wd->type != WC_HASH_TYPE_NONE)
+++			wc_HashFree(&wd->hash, wd->type);
+++		free(wd);
+++		dctx->priv = NULL;
+++	}
+++}
+++
+++int apk_digest_ctx_update(struct apk_digest_ctx *dctx, const void *ptr, size_t sz)
+++{
+++	struct apk_wolf_digest *wd = wolf_digest(dctx);
+++	const unsigned char *p = ptr;
+++
+++	assert(dctx->alg != APK_DIGEST_NONE);
+++	while (sz) {
+++		word32 n = sz > UINT32_MAX ? UINT32_MAX : (word32)sz;
+++
+++		if (wc_HashUpdate(&wd->hash, wd->type, p, n)) return -APKE_CRYPTO_ERROR;
+++		p += n;
+++		sz -= n;
+++	}
+++	return 0;
+++}
+++
+++int apk_digest_ctx_final(struct apk_digest_ctx *dctx, struct apk_digest *d)
+++{
+++	struct apk_wolf_digest *wd = wolf_digest(dctx);
+++
+++	assert(dctx->alg != APK_DIGEST_NONE);
+++	if (wc_HashFinal(&wd->hash, wd->type, d->data)) {
+++		apk_digest_reset(d);
+++		return -APKE_CRYPTO_ERROR;
+++	}
+++	d->alg = dctx->alg;
+++	d->len = apk_digest_alg_len(d->alg);
+++	return 0;
+++}
+++
+++static int apk_load_file_at(int dirfd, const char *fn, unsigned char **buf, size_t *n)
+++{
+++	struct stat stats;
+++	size_t size;
+++	int fd;
+++
+++	if ((fd = openat(dirfd, fn, O_RDONLY | O_CLOEXEC)) < 0)
+++		return -errno;
+++
+++	if (fstat(fd, &stats)) {
+++		int ret = -errno;
+++		close(fd);
+++		return ret;
+++	}
+++
+++	size = (size_t)stats.st_size;
+++	if (!size || size > APK_KEYFILE_MAX_LENGTH) {
+++		close(fd);
+++		return -APKE_CRYPTO_KEY_FORMAT;
+++	}
+++	if ((*buf = calloc(1, size + 1)) == NULL) {
+++		close(fd);
+++		return -ENOMEM;
+++	}
+++
+++	if (read(fd, *buf, size) != (ssize_t)size) {
+++		int ret = errno ? -errno : -EIO;
+++		close(fd);
+++		wc_ForceZero(*buf, size);
+++		free(*buf);
+++		*buf = NULL;
+++		return ret;
+++	}
+++	close(fd);
+++
+++	*n = size;
+++	return 0;
+++}
+++
+++/* DER length and unsigned INTEGER encoding, for RSAPublicKey below. */
+++static word32 der_put_len(unsigned char *out, word32 len)
+++{
+++	if (len < 0x80) {
+++		out[0] = len;
+++		return 1;
+++	}
+++	if (len < 0x100) {
+++		out[0] = 0x81;
+++		out[1] = len;
+++		return 2;
+++	}
+++	out[0] = 0x82;
+++	out[1] = len >> 8;
+++	out[2] = len;
+++	return 3;
+++}
+++
+++static word32 der_put_uint(unsigned char *out, const unsigned char *v, word32 vlen)
+++{
+++	word32 pad, n = 0;
+++
+++	while (vlen > 1 && v[0] == 0) {
+++		v++;
+++		vlen--;
+++	}
+++	pad = (v[0] & 0x80) ? 1 : 0;
+++
+++	out[n++] = 0x02;
+++	n += der_put_len(out + n, vlen + pad);
+++	if (pad) out[n++] = 0;
+++	memcpy(out + n, v, vlen);
+++	return n + vlen;
+++}
+++
+++/* PKCS#1 RSAPublicKey, as OpenSSL's i2d_PublicKey() and mbedTLS'
+++ * mbedtls_pk_write_pubkey() produce it. */
+++static int apk_rsa_public_der(RsaKey *rsa, unsigned char *out, word32 *outlen)
+++{
+++	unsigned char n[RSA_MAX_SIZE / 8], e[RSA_MAX_SIZE / 8];
+++	unsigned char body[APK_RSA_PUB_MAX_LENGTH];
+++	word32 nlen = sizeof n, elen = sizeof e, blen = 0, hlen;
+++
+++	if (wc_RsaFlattenPublicKey(rsa, e, &elen, n, &nlen) || !nlen || !elen)
+++		return -APKE_CRYPTO_ERROR;
+++
+++	blen += der_put_uint(body + blen, n, nlen);
+++	blen += der_put_uint(body + blen, e, elen);
+++
+++	if (*outlen < blen + 4)
+++		return -APKE_CRYPTO_ERROR;
+++	out[0] = 0x30;
+++	hlen = 1 + der_put_len(out + 1, blen);
+++	memcpy(out + hlen, body, blen);
+++	*outlen = hlen + blen;
+++	return 0;
+++}
+++
+++/* The key id is the start of the SHA-512 of the public key in the form the
+++ * other backends hash: RSAPublicKey for RSA, the uncompressed point for EC. */
+++static int apk_pkey_fingerprint(struct apk_pkey *pkey)
+++{
+++	struct apk_wolf_pkey *wp = wolf_pkey(pkey);
+++	unsigned char pub[APK_RSA_PUB_MAX_LENGTH];
+++	unsigned char dig[APK_DIGEST_LENGTH_SHA512];
+++	word32 len = sizeof pub;
+++
+++	switch (wp->type) {
+++	case APK_WOLF_KEY_RSA:
+++		if (apk_rsa_public_der(&wp->key.rsa, pub, &len))
+++			return -APKE_CRYPTO_ERROR;
+++		break;
+++	case APK_WOLF_KEY_ECC:
+++		if (wc_ecc_export_x963(&wp->key.ecc, pub, &len))
+++			return -APKE_CRYPTO_ERROR;
+++		break;
+++	default:
+++		return -APKE_CRYPTO_ERROR;
+++	}
+++
+++	if (wc_Hash(WC_HASH_TYPE_SHA512, pub, len, dig, sizeof dig))
+++		return -APKE_CRYPTO_ERROR;
+++
+++	memcpy(pkey->id, dig, sizeof pkey->id);
+++	return 0;
+++}
+++
+++void apk_pkey_free(struct apk_pkey *pkey)
+++{
+++	struct apk_wolf_pkey *wp = wolf_pkey(pkey);
+++
+++	if (wp) {
+++		if (wp->type == APK_WOLF_KEY_RSA)
+++			wc_FreeRsaKey(&wp->key.rsa);
+++		else if (wp->type == APK_WOLF_KEY_ECC)
+++			wc_ecc_free(&wp->key.ecc);
+++		wc_ForceZero(wp, sizeof *wp);
+++		free(wp);
+++		pkey->priv = NULL;
+++	}
+++}
+++
+++static int apk_wolf_decode_pub(struct apk_wolf_pkey *wp, const unsigned char *in, word32 sz)
+++{
+++	word32 idx;
+++
+++	if (wc_InitRsaKey(&wp->key.rsa, NULL) == 0) {
+++		idx = 0;
+++		if (wc_RsaPublicKeyDecode(in, &idx, &wp->key.rsa, sz) == 0) {
+++			wp->type = APK_WOLF_KEY_RSA;
+++			return 0;
+++		}
+++		wc_FreeRsaKey(&wp->key.rsa);
+++	}
+++
+++	if (wc_ecc_init(&wp->key.ecc) == 0) {
+++		idx = 0;
+++		if (wc_EccPublicKeyDecode(in, &idx, &wp->key.ecc, sz) == 0) {
+++			wp->type = APK_WOLF_KEY_ECC;
+++			return 0;
+++		}
+++		wc_ecc_free(&wp->key.ecc);
+++	}
+++
+++	return -APKE_CRYPTO_KEY_FORMAT;
+++}
+++
+++static int apk_wolf_decode_priv(struct apk_wolf_pkey *wp, unsigned char *in, word32 sz)
+++{
+++	word32 start = 0, idx;
+++
+++	/* Skip a PKCS#8 wrapper if there is one. */
+++	if (wc_GetPkcs8TraditionalOffset(in, &start, sz) < 0)
+++		start = 0;
+++
+++	if (wc_InitRsaKey(&wp->key.rsa, NULL) == 0) {
+++		idx = start;
+++		if (wc_RsaPrivateKeyDecode(in, &idx, &wp->key.rsa, sz) == 0) {
+++			wp->type = APK_WOLF_KEY_RSA;
+++			return 0;
+++		}
+++		wc_FreeRsaKey(&wp->key.rsa);
+++	}
+++
+++	if (wc_ecc_init(&wp->key.ecc) == 0) {
+++		idx = start;
+++		if (wc_EccPrivateKeyDecode(in, &idx, &wp->key.ecc, sz) == 0) {
+++			wp->type = APK_WOLF_KEY_ECC;
+++			/* SEC1 keys may omit the public point */
+++			if (wp->key.ecc.type == ECC_PRIVATEKEY_ONLY &&
+++			    wc_ecc_make_pub(&wp->key.ecc, NULL))
+++				return -APKE_CRYPTO_KEY_FORMAT;
+++			return 0;
+++		}
+++		wc_ecc_free(&wp->key.ecc);
+++	}
+++
+++	return -APKE_CRYPTO_KEY_FORMAT;
+++}
+++
+++int apk_pkey_load(struct apk_pkey *pkey, int dirfd, const char *fn, int priv)
+++{
+++	struct apk_wolf_pkey *wp;
+++	unsigned char *buf = NULL, *in;
+++	DerBuffer *der = NULL;
+++	size_t blen = 0;
+++	word32 insz;
+++	int ret;
+++
+++	pkey->priv = NULL;
+++
+++	ret = apk_load_file_at(dirfd, fn, &buf, &blen);
+++	if (ret) return ret;
+++
+++	in = buf;
+++	insz = (word32)blen;
+++	if (strstr((const char *)buf, "-----BEGIN ") != NULL) {
+++		if (wc_PemToDer(buf, (long)blen, priv ? PRIVATEKEY_TYPE : PUBLICKEY_TYPE,
+++				&der, NULL, NULL, NULL)) {
+++			ret = -APKE_CRYPTO_KEY_FORMAT;
+++			goto out;
+++		}
+++		in = der->buffer;
+++		insz = der->length;
+++	}
+++
+++	wp = calloc(1, sizeof *wp);
+++	if (!wp) {
+++		ret = -ENOMEM;
+++		goto out;
+++	}
+++	pkey->priv = wp;
+++
+++	if (priv)
+++		ret = apk_wolf_decode_priv(wp, in, insz);
+++	else
+++		ret = apk_wolf_decode_pub(wp, in, insz);
+++
+++	if (ret == 0 && apk_pkey_fingerprint(pkey))
+++		ret = -APKE_CRYPTO_ERROR;
+++	if (ret)
+++		apk_pkey_free(pkey);
+++
+++out:
+++	wc_FreeDer(&der);
+++	wc_ForceZero(buf, blen);
+++	free(buf);
+++	return ret;
+++}
+++
+++int apk_sign_start(struct apk_digest_ctx *dctx, uint8_t alg, struct apk_pkey *pkey)
+++{
+++	struct apk_wolf_digest *wd = wolf_digest(dctx);
+++
+++	if (apk_digest_ctx_reset_alg(dctx, alg))
+++		return -APKE_CRYPTO_ERROR;
+++
+++	wd->sigver_key = pkey;
+++	return 0;
+++}
+++
+++static int apk_wolf_digest_info(uint8_t alg, const struct apk_digest *dig, unsigned char *out)
+++{
+++	enum wc_HashType type = apk_digest_alg_to_wolf(alg);
+++
+++	return (int)wc_EncodeSignature(out, dig->data, wc_HashGetDigestSize(type),
+++				       wc_HashGetOID(type));
+++}
+++
+++int apk_sign(struct apk_digest_ctx *dctx, void *sig, size_t *len)
+++{
+++	struct apk_wolf_digest *wd = wolf_digest(dctx);
+++	struct apk_wolf_pkey *wp;
+++	struct apk_digest dig;
+++	unsigned char info[APK_DIGEST_INFO_MAX_LENGTH];
+++	WC_RNG rng;
+++	word32 outlen;
+++	int infolen, r = -APKE_SIGNATURE_GEN_FAILURE;
+++
+++	if (!wd->sigver_key)
+++		return -APKE_CRYPTO_ERROR;
+++	wp = wolf_pkey(wd->sigver_key);
+++
+++	if (apk_digest_ctx_final(dctx, &dig) || *len > UINT32_MAX || wc_InitRng(&rng))
+++		goto final;
+++
+++	outlen = (word32)*len;
+++	switch (wp->type) {
+++	case APK_WOLF_KEY_RSA:
+++		infolen = apk_wolf_digest_info(dctx->alg, &dig, info);
+++		if (infolen <= 0) break;
+++		r = wc_RsaSSL_Sign(info, infolen, sig, outlen, &wp->key.rsa, &rng);
+++		if (r > 0) {
+++			*len = r;
+++			r = 0;
+++		} else {
+++			r = -APKE_SIGNATURE_GEN_FAILURE;
+++		}
+++		break;
+++	case APK_WOLF_KEY_ECC:
+++#ifdef WOLFSSL_ECDSA_DETERMINISTIC_K
+++		/* Reproducible signatures, as the OpenSSL backend does (RFC 6979) */
+++		wc_ecc_set_deterministic(&wp->key.ecc, 1);
+++#endif
+++		if (wc_ecc_sign_hash(dig.data, wc_HashGetDigestSize(apk_digest_alg_to_wolf(dctx->alg)),
+++				     sig, &outlen, &rng, &wp->key.ecc) == 0) {
+++			*len = outlen;
+++			r = 0;
+++		}
+++		break;
+++	default:
+++		break;
+++	}
+++	wc_FreeRng(&rng);
+++
+++final:
+++	wd->sigver_key = NULL;
+++	return r;
+++}
+++
+++int apk_verify_start(struct apk_digest_ctx *dctx, uint8_t alg, struct apk_pkey *pkey)
+++{
+++	struct apk_wolf_digest *wd = wolf_digest(dctx);
+++
+++	if (apk_digest_ctx_reset_alg(dctx, alg))
+++		return -APKE_CRYPTO_ERROR;
+++
+++	wd->sigver_key = pkey;
+++	return 0;
+++}
+++
+++static int apk_wolf_verify_rsa(RsaKey *rsa, uint8_t alg, const struct apk_digest *dig,
+++			       const void *sig, size_t len)
+++{
+++	unsigned char info[APK_DIGEST_INFO_MAX_LENGTH];
+++	unsigned char tmp[RSA_MAX_SIZE / 8];
+++	unsigned char *out = NULL;
+++	int infolen, outlen;
+++
+++	if (len > sizeof tmp)
+++		return -1;
+++
+++	infolen = apk_wolf_digest_info(alg, dig, info);
+++	if (infolen <= 0)
+++		return -1;
+++
+++	memcpy(tmp, sig, len);
+++	outlen = wc_RsaSSL_VerifyInline(tmp, (word32)len, &out, rsa);
+++	if (outlen != infolen || !out || memcmp(out, info, infolen) != 0)
+++		return -1;
+++
+++	return 0;
+++}
+++
+++int apk_verify(struct apk_digest_ctx *dctx, void *sig, size_t len)
+++{
+++	struct apk_wolf_digest *wd = wolf_digest(dctx);
+++	struct apk_wolf_pkey *wp;
+++	struct apk_digest dig;
+++	int res = 0, r = 0;
+++
+++	if (!wd->sigver_key)
+++		return -APKE_CRYPTO_ERROR;
+++	wp = wolf_pkey(wd->sigver_key);
+++
+++	if (apk_digest_ctx_final(dctx, &dig)) {
+++		r = -APKE_CRYPTO_ERROR;
+++		goto final;
+++	}
+++
+++	switch (wp->type) {
+++	case APK_WOLF_KEY_RSA:
+++		if (apk_wolf_verify_rsa(&wp->key.rsa, dctx->alg, &dig, sig, len))
+++			r = -APKE_SIGNATURE_INVALID;
+++		break;
+++	case APK_WOLF_KEY_ECC:
+++		if (len > UINT32_MAX ||
+++		    wc_ecc_verify_hash(sig, (word32)len, dig.data,
+++				       wc_HashGetDigestSize(apk_digest_alg_to_wolf(dctx->alg)),
+++				       &res, &wp->key.ecc) || res != 1)
+++			r = -APKE_SIGNATURE_INVALID;
+++		break;
+++	default:
+++		r = -APKE_SIGNATURE_INVALID;
+++		break;
+++	}
+++
+++final:
+++	wd->sigver_key = NULL;
+++	return r;
+++}
+++
+++static void apk_crypto_cleanup(void)
+++{
+++	wolfCrypt_Cleanup();
+++}
+++
+++void apk_crypto_init(void)
+++{
+++	atexit(apk_crypto_cleanup);
+++	wolfCrypt_Init();
+++}
+-- 
+2.47.0
+

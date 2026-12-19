@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Hutchings <andrew@wolfssl.com>
+Date: Tue, 27 Oct 2026 16:00:00 +0000
+Subject: [PATCH 4/8] px5g-wolfssl: select the wolfSSL features it uses
+
+px5g generates keys and certificates with subject alternative names and
+key usage extensions. Select certificate generation, key generation and
+SAN support so it builds against a WOLFSSL_MINIMAL library.
+---
+ package/utils/px5g-wolfssl/Makefile | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/package/utils/px5g-wolfssl/Makefile b/package/utils/px5g-wolfssl/Makefile
+index ba208f6ca5..8f8c17dd71 100644
+--- a/package/utils/px5g-wolfssl/Makefile
++++ b/package/utils/px5g-wolfssl/Makefile
+@@ -21,7 +21,8 @@ define Package/px5g-wolfssl
+   CATEGORY:=Utilities
+   SUBMENU:=Encryption
+   TITLE:=X.509 certificate generator (using WolfSSL)
+-  DEPENDS:=+libwolfssl
++  DEPENDS:=+libwolfssl +@WOLFSSL_HAS_CERTGEN +@WOLFSSL_HAS_KEYGEN \
++	+@WOLFSSL_ALT_NAMES
+   PROVIDES:=px5g
+   VARIANT:=wolfssl
+ endef
+-- 
+2.47.0
+

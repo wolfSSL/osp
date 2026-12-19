@@ -1,0 +1,613 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Hutchings <andrew@wolfssl.com>
+Date: Tue, 27 Oct 2026 16:00:00 +0000
+Subject: [PATCH 5/8] ustream-ssl: add a native wolfSSL backend
+
+The wolfSSL build of ustream-ssl reused the OpenSSL backend through
+wolfSSL's OpenSSL compatibility layer, the only reason the default image
+needed it; on a MIPS 24Kc the layer is about 440 KB of libwolfssl.
+
+Add a backend that only uses the native wolfSSL API. Host names are checked
+during the handshake and a mismatch clears valid_cn, leaving the decision
+to the application as the other backends do; chain verification failures
+fail the handshake and are reported through notify_verify_error, as the
+compat-based build did. libustream-wolfssl no longer needs anything beyond
+the default WOLFSSL_MINIMAL features.
+
+The backend is carried as a patch until it is merged in ustream-ssl.
+---
+ package/libs/ustream-ssl/Makefile                  |   2 +-
+ .../100-ustream-wolfssl-add-native-backend.patch   | 569 +++++++++++++++++++++
+ 2 files changed, 570 insertions(+), 1 deletion(-)
+
+diff --git a/package/libs/ustream-ssl/Makefile b/package/libs/ustream-ssl/Makefile
+index 07c4b23e81..34e1c0f84b 100644
+--- a/package/libs/ustream-ssl/Makefile
++++ b/package/libs/ustream-ssl/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=ustream-ssl
+-PKG_RELEASE:=1
++PKG_RELEASE:=2
+ 
+ PKG_SOURCE_PROTO:=git
+ PKG_SOURCE_URL=$(PROJECT_GIT)/project/ustream-ssl.git
+diff --git a/package/libs/ustream-ssl/patches/100-ustream-wolfssl-add-native-backend.patch b/package/libs/ustream-ssl/patches/100-ustream-wolfssl-add-native-backend.patch
+new file mode 100644
+index 0000000000..ad12f16d39
+--- /dev/null
++++ b/package/libs/ustream-ssl/patches/100-ustream-wolfssl-add-native-backend.patch
+@@ -0,0 +1,569 @@
++From: Andrew Hutchings <andrew@wolfssl.com>
++Subject: [PATCH] ustream-wolfssl: add a native wolfSSL backend
++
++The wolfSSL build reused the OpenSSL backend through wolfSSL's OpenSSL
++compatibility layer, which forces wolfSSL to be built with
++--enable-opensslextra. On a MIPS 24Kc that layer adds about 440 KB to the
++library (about 120 KB compressed).
++
++Add a backend that only uses the native wolfSSL API:
++- host name checked during the handshake (wolfSSL_check_domain_name); a
++  mismatch clears valid_cn and leaves the decision to the application,
++  as with the other backends
++- chain verification failures fail the handshake and are reported through
++  notify_verify_error, as the wolfSSL build did before
++- SNI, cipher lists, CA/cert/key loading and I/O through native calls
++
++diff --git a/CMakeLists.txt b/CMakeLists.txt
++index 3784dff..89a4be0 100644
++--- a/CMakeLists.txt
+++++ b/CMakeLists.txt
++@@ -24,7 +24,7 @@ IF(MBEDTLS)
++ ELSEIF(WOLFSSL)
++   ADD_DEFINITIONS(-DHAVE_WOLFSSL)
++   FIND_LIBRARY(wolfssl_library wolfssl)
++-  SET(SSL_SRC ustream-io-wolfssl.c ustream-openssl.c)
+++  SET(SSL_SRC ustream-wolfssl.c)
++   SET(SSL_LIB ${wolfssl_library} m)
++   SET(CMAKE_REQUIRED_LIBRARIES "${wolfssl_library} -lm")
++ ELSE()
++diff --git a/ustream-internal.h b/ustream-internal.h
++index 4eec9cd..39ca7dc 100644
++--- a/ustream-internal.h
+++++ b/ustream-internal.h
++@@ -23,6 +23,8 @@
++ 
++ #if defined(HAVE_MBEDTLS)
++ #include "ustream-mbedtls.h"
+++#elif defined(HAVE_WOLFSSL)
+++#include "ustream-wolfssl.h"
++ #else
++ #include "ustream-openssl.h"
++ #endif
++diff --git a/ustream-wolfssl.c b/ustream-wolfssl.c
++new file mode 100644
++index 0000000..3d5e2fa
++--- /dev/null
+++++ b/ustream-wolfssl.c
++@@ -0,0 +1,457 @@
+++/*
+++ * ustream-ssl - library for SSL over ustream
+++ *
+++ * Copyright (C) 2026 wolfSSL Inc.
+++ *
+++ * Permission to use, copy, modify, and/or distribute this software for any
+++ * purpose with or without fee is hereby granted, provided that the above
+++ * copyright notice and this permission notice appear in all copies.
+++ *
+++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+++ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+++ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+++ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+++ */
+++
+++#include <stdlib.h>
+++#include <string.h>
+++
+++#include <libubox/ustream.h>
+++
+++#include "ustream-ssl.h"
+++#include "ustream-internal.h"
+++
+++#include <wolfssl/error-ssl.h>
+++#include <wolfssl/wolfcrypt/error-crypt.h>
+++#include <wolfssl/wolfcrypt/logging.h>
+++
+++/* Ciphersuite preference, as for the OpenSSL backend:
+++ * - for server, no weak ciphers are used if you use an ECDSA key.
+++ * - forward-secret (pfs), authenticated (AEAD) ciphers are at the top:
+++ *   	chacha20-poly1305, the fastest in software, 256-bits
+++ * 	aes128-gcm, 128-bits
+++ * 	aes256-gcm, 256-bits
+++ * - key exchange: prefer ECDHE, then DHE (client only)
+++ * - forward-secret ECDSA CBC ciphers (client-only)
+++ * - forward-secret RSA CBC ciphers
+++ * - non-pfs ciphers
+++ *	aes128, aes256, 3DES(client only)
+++ *
+++ * Suites the library was built without are skipped by wolfSSL.
+++ */
+++
+++#define tls13_ciphers							\
+++				"TLS13-CHACHA20-POLY1305-SHA256:"	\
+++				"TLS13-AES128-GCM-SHA256:"		\
+++				"TLS13-AES256-GCM-SHA384"
+++
+++#define ecdhe_aead_ciphers						\
+++				"ECDHE-ECDSA-CHACHA20-POLY1305:"	\
+++				"ECDHE-ECDSA-AES128-GCM-SHA256:"	\
+++				"ECDHE-ECDSA-AES256-GCM-SHA384:"	\
+++				"ECDHE-RSA-CHACHA20-POLY1305:"		\
+++				"ECDHE-RSA-AES128-GCM-SHA256:"		\
+++				"ECDHE-RSA-AES256-GCM-SHA384"
+++
+++#define dhe_aead_ciphers						\
+++				"DHE-RSA-CHACHA20-POLY1305:"		\
+++				"DHE-RSA-AES128-GCM-SHA256:"		\
+++				"DHE-RSA-AES256-GCM-SHA384"
+++
+++#define ecdhe_ecdsa_cbc_ciphers						\
+++				"ECDHE-ECDSA-AES128-SHA:"		\
+++				"ECDHE-ECDSA-AES256-SHA"
+++
+++#define ecdhe_rsa_cbc_ciphers						\
+++				"ECDHE-RSA-AES128-SHA:"			\
+++				"ECDHE-RSA-AES256-SHA"
+++
+++#define dhe_cbc_ciphers							\
+++				"DHE-RSA-AES128-SHA:"			\
+++				"DHE-RSA-AES256-SHA:"			\
+++				"DHE-DES-CBC3-SHA"
+++
+++#define non_pfs_aes							\
+++				"AES128-GCM-SHA256:"			\
+++				"AES256-GCM-SHA384:"			\
+++				"AES128-SHA:"				\
+++				"AES256-SHA"
+++
+++#define server_cipher_list						\
+++				tls13_ciphers ":"			\
+++				ecdhe_aead_ciphers ":"			\
+++				ecdhe_rsa_cbc_ciphers ":"		\
+++				non_pfs_aes
+++
+++#define client_cipher_list						\
+++				tls13_ciphers ":"			\
+++				ecdhe_aead_ciphers ":"			\
+++				dhe_aead_ciphers ":"			\
+++				ecdhe_ecdsa_cbc_ciphers ":"		\
+++				ecdhe_rsa_cbc_ciphers ":"		\
+++				dhe_cbc_ciphers ":"			\
+++				non_pfs_aes ":"				\
+++				"DES-CBC3-SHA"
+++
+++/* wolfSSL's logging callback is global, so debug output goes to the context
+++ * that asked for it last. */
+++static struct ustream_ssl_ctx *debug_ctx;
+++
+++static int s_ustream_read(WOLFSSL *ssl, char *buf, int len, void *ctx)
+++{
+++	struct ustream *s = ctx;
+++	char *sbuf;
+++	int slen;
+++
+++	if (s->eof)
+++		return WOLFSSL_CBIO_ERR_CONN_CLOSE;
+++
+++	sbuf = ustream_get_read_buf(s, &slen);
+++	if (slen > len)
+++		slen = len;
+++
+++	if (!slen)
+++		return WOLFSSL_CBIO_ERR_WANT_READ;
+++
+++	memcpy(buf, sbuf, slen);
+++	ustream_consume(s, slen);
+++
+++	return slen;
+++}
+++
+++static int s_ustream_write(WOLFSSL *ssl, char *buf, int len, void *ctx)
+++{
+++	struct ustream *s = ctx;
+++	int ret;
+++
+++	if (s->write_error)
+++		return WOLFSSL_CBIO_ERR_CONN_CLOSE;
+++
+++	ret = ustream_write(s, buf, len, false);
+++	if (ret < 0 || s->write_error)
+++		return WOLFSSL_CBIO_ERR_GENERAL;
+++
+++	if (!ret)
+++		return WOLFSSL_CBIO_ERR_WANT_WRITE;
+++
+++	return ret;
+++}
+++
+++/*
+++ * Chain errors fail the handshake and are reported through
+++ * notify_verify_error by __ustream_ssl_connect(). A host name mismatch only
+++ * clears valid_cn, leaving the decision to the application as the other
+++ * backends do.
+++ */
+++static int verify_cb(int preverify, WOLFSSL_X509_STORE_CTX *store)
+++{
+++	struct ustream_ssl *us = store->userCtx;
+++
+++	if (preverify)
+++		return 1;
+++
+++	if (store->error == DOMAIN_NAME_MISMATCH && us) {
+++		us->valid_cn = false;
+++		return 1;
+++	}
+++
+++	return 0;
+++}
+++
+++__hidden void ustream_set_io(struct ustream_ssl *us)
+++{
+++	wolfSSL_SetCertCbCtx(us->ssl, us);
+++
+++	if (!us->conn) {
+++		wolfSSL_set_fd(us->ssl, us->fd.fd);
+++		return;
+++	}
+++
+++	wolfSSL_SSLSetIORecv(us->ssl, s_ustream_read);
+++	wolfSSL_SSLSetIOSend(us->ssl, s_ustream_write);
+++	wolfSSL_SetIOReadCtx(us->ssl, us->conn);
+++	wolfSSL_SetIOWriteCtx(us->ssl, us->conn);
+++}
+++
+++static void ustream_ssl_apply_verify(struct ustream_ssl_ctx *ctx)
+++{
+++	int mode = WOLFSSL_VERIFY_NONE;
+++
+++	if (!ctx->server && ctx->require_validation)
+++		mode = WOLFSSL_VERIFY_PEER;
+++
+++	wolfSSL_CTX_set_verify(ctx->ctx, mode,
+++			       mode == WOLFSSL_VERIFY_NONE ? NULL : verify_cb);
+++}
+++
+++__hidden struct ustream_ssl_ctx *
+++__ustream_ssl_context_new(bool server)
+++{
+++	struct ustream_ssl_ctx *ctx;
+++	WOLFSSL_METHOD *m;
+++
+++	ctx = calloc(1, sizeof(*ctx));
+++	if (!ctx)
+++		return NULL;
+++
+++	if (server)
+++		m = wolfSSLv23_server_method();
+++	else
+++		m = wolfSSLv23_client_method();
+++
+++	ctx->ctx = wolfSSL_CTX_new(m);
+++	if (!ctx->ctx) {
+++		free(ctx);
+++		return NULL;
+++	}
+++
+++	ctx->server = server;
+++	ctx->require_validation = true;
+++	ustream_ssl_apply_verify(ctx);
+++
+++	if (server) {
+++		wolfSSL_CTX_SetMinVersion(ctx->ctx, WOLFSSL_TLSV1_2);
+++		wolfSSL_CTX_set_cipher_list(ctx->ctx, server_cipher_list);
+++	} else {
+++		wolfSSL_CTX_set_cipher_list(ctx->ctx, client_cipher_list);
+++	}
+++
+++	return ctx;
+++}
+++
+++__hidden int __ustream_ssl_add_ca_crt_file(struct ustream_ssl_ctx *ctx, const char *file)
+++{
+++	if (wolfSSL_CTX_load_verify_locations(ctx->ctx, file, NULL) != WOLFSSL_SUCCESS)
+++		return -1;
+++
+++	return 0;
+++}
+++
+++__hidden int __ustream_ssl_set_crt_file(struct ustream_ssl_ctx *ctx, const char *file)
+++{
+++	if (wolfSSL_CTX_use_certificate_chain_file(ctx->ctx, file) == WOLFSSL_SUCCESS)
+++		return 0;
+++
+++	if (wolfSSL_CTX_use_certificate_file(ctx->ctx, file, WOLFSSL_FILETYPE_ASN1) == WOLFSSL_SUCCESS)
+++		return 0;
+++
+++	return -1;
+++}
+++
+++__hidden int __ustream_ssl_set_key_file(struct ustream_ssl_ctx *ctx, const char *file)
+++{
+++	if (wolfSSL_CTX_use_PrivateKey_file(ctx->ctx, file, WOLFSSL_FILETYPE_PEM) == WOLFSSL_SUCCESS)
+++		return 0;
+++
+++	if (wolfSSL_CTX_use_PrivateKey_file(ctx->ctx, file, WOLFSSL_FILETYPE_ASN1) == WOLFSSL_SUCCESS)
+++		return 0;
+++
+++	return -1;
+++}
+++
+++__hidden int __ustream_ssl_set_ciphers(struct ustream_ssl_ctx *ctx, const char *ciphers)
+++{
+++	if (wolfSSL_CTX_set_cipher_list(ctx->ctx, ciphers) != WOLFSSL_SUCCESS)
+++		return -1;
+++
+++	return 0;
+++}
+++
+++__hidden int __ustream_ssl_set_require_validation(struct ustream_ssl_ctx *ctx, bool require)
+++{
+++	ctx->require_validation = require;
+++	ustream_ssl_apply_verify(ctx);
+++
+++	return 0;
+++}
+++
+++__hidden void __ustream_ssl_context_free(struct ustream_ssl_ctx *ctx)
+++{
+++	if (debug_ctx == ctx) {
+++		wolfSSL_SetLoggingCb(NULL);
+++		debug_ctx = NULL;
+++	}
+++
+++	wolfSSL_CTX_free(ctx->ctx);
+++	free(ctx);
+++}
+++
+++__hidden void *__ustream_ssl_session_new(struct ustream_ssl_ctx *ctx)
+++{
+++	return wolfSSL_new(ctx->ctx);
+++}
+++
+++/* No close_notify on free, matching the quiet shutdown of the OpenSSL backend
+++ * and the mbedTLS backend; the underlying stream may already be gone. */
+++__hidden void __ustream_ssl_session_free(struct ustream_ssl *us)
+++{
+++	wolfSSL_free(us->ssl);
+++}
+++
+++__hidden void __ustream_ssl_update_peer_cn(struct ustream_ssl *us)
+++{
+++	/* Checked against the peer certificate during the handshake; verify_cb()
+++	 * clears valid_cn again on a mismatch. */
+++	if (wolfSSL_is_init_finished(us->ssl))
+++		return;
+++
+++	if (wolfSSL_check_domain_name(us->ssl, us->peer_cn) == WOLFSSL_SUCCESS)
+++		us->valid_cn = true;
+++}
+++
+++static void ustream_ssl_error(struct ustream_ssl *us, int ret)
+++{
+++	us->error = ret;
+++	uloop_timeout_set(&us->error_timer, 0);
+++}
+++
+++static bool ustream_ssl_is_verify_error(int r)
+++{
+++	switch (r) {
+++	case ASN_PARSE_E:
+++	case ASN_VERSION_E:
+++	case ASN_GETINT_E:
+++	case ASN_RSA_KEY_E:
+++	case ASN_OBJECT_ID_E:
+++	case ASN_TAG_NULL_E:
+++	case ASN_EXPECT_0_E:
+++	case ASN_BITSTR_E:
+++	case ASN_UNKNOWN_OID_E:
+++	case ASN_DATE_SZ_E:
+++	case ASN_BEFORE_DATE_E:
+++	case ASN_AFTER_DATE_E:
+++	case ASN_SIG_OID_E:
+++	case ASN_TIME_E:
+++	case ASN_INPUT_E:
+++	case ASN_SIG_CONFIRM_E:
+++	case ASN_SIG_HASH_E:
+++	case ASN_SIG_KEY_E:
+++	case ASN_DH_KEY_E:
+++	case ASN_CRIT_EXT_E:
+++	case ASN_ALT_NAME_E:
+++	case ASN_NO_PEM_HEADER:
+++	case ASN_ECC_KEY_E:
+++	case ASN_NO_SIGNER_E:
+++	case ASN_CRL_CONFIRM_E:
+++	case ASN_CRL_NO_SIGNER_E:
+++	case ASN_OCSP_CONFIRM_E:
+++	case ASN_NAME_INVALID_E:
+++	case ASN_NO_SKID:
+++	case ASN_NO_AKID:
+++	case ASN_NO_KEYUSAGE:
+++	case ASN_COUNTRY_SIZE_E:
+++	case ASN_PATHLEN_SIZE_E:
+++	case ASN_PATHLEN_INV_E:
+++	case ASN_SELF_SIGNED_E:
+++	case DOMAIN_NAME_MISMATCH:
+++		return true;
+++	}
+++
+++	return false;
+++}
+++
+++__hidden enum ssl_conn_status __ustream_ssl_connect(struct ustream_ssl *us)
+++{
+++	struct ustream_ssl_ctx *ctx = us->ctx;
+++	int r;
+++
+++	if (us->server)
+++		r = wolfSSL_accept(us->ssl);
+++	else
+++		r = wolfSSL_connect(us->ssl);
+++
+++	if (r == WOLFSSL_SUCCESS) {
+++		if (!us->server && ctx->require_validation) {
+++			us->valid_cert = true;
+++			us->valid_cn = us->valid_cn && us->peer_cn;
+++		} else {
+++			us->valid_cn = false;
+++		}
+++		return U_SSL_OK;
+++	}
+++
+++	r = wolfSSL_get_error(us->ssl, r);
+++	if (r == WOLFSSL_ERROR_WANT_READ || r == WOLFSSL_ERROR_WANT_WRITE)
+++		return U_SSL_PENDING;
+++
+++	/* As before for wolfSSL: the handshake has failed, so no data can be
+++	 * exchanged; let the application handle the verification failure. */
+++	if (!us->server && ustream_ssl_is_verify_error(r)) {
+++		us->valid_cn = false;
+++		if (us->notify_verify_error)
+++			us->notify_verify_error(us, r, wc_GetErrorString(r));
+++		return U_SSL_OK;
+++	}
+++
+++	ustream_ssl_error(us, r);
+++	return U_SSL_ERROR;
+++}
+++
+++static int ustream_ssl_check_return(struct ustream_ssl *us, int ret)
+++{
+++	int r = wolfSSL_get_error(us->ssl, ret);
+++
+++	switch (r) {
+++	case WOLFSSL_ERROR_WANT_READ:
+++	case WOLFSSL_ERROR_WANT_WRITE:
+++		return U_SSL_PENDING;
+++	case WOLFSSL_ERROR_ZERO_RETURN:
+++	case SOCKET_PEER_CLOSED_E:
+++		return 0;
+++	default:
+++		ustream_ssl_error(us, r);
+++		return U_SSL_ERROR;
+++	}
+++}
+++
+++__hidden int __ustream_ssl_write(struct ustream_ssl *us, const char *buf, int len)
+++{
+++	int ret;
+++
+++	ret = wolfSSL_write(us->ssl, buf, len);
+++	if (ret > 0)
+++		return ret;
+++
+++	ret = ustream_ssl_check_return(us, ret);
+++	if (ret == U_SSL_PENDING)
+++		return 0;
+++
+++	return -1;
+++}
+++
+++__hidden int __ustream_ssl_read(struct ustream_ssl *us, char *buf, int len)
+++{
+++	int ret;
+++
+++	ret = wolfSSL_read(us->ssl, buf, len);
+++	if (ret > 0)
+++		return ret;
+++
+++	return ustream_ssl_check_return(us, ret);
+++}
+++
+++static void debug_cb(const int level, const char *const msg)
+++{
+++	struct ustream_ssl_ctx *ctx = debug_ctx;
+++
+++	if (ctx && ctx->debug_cb)
+++		ctx->debug_cb(ctx->debug_cb_priv, level, msg);
+++}
+++
+++__hidden void __ustream_ssl_set_debug(struct ustream_ssl_ctx *ctx, int level,
+++				      ustream_ssl_debug_cb cb, void *cb_priv)
+++{
+++	ctx->debug_cb = cb;
+++	ctx->debug_cb_priv = cb_priv;
+++	debug_ctx = ctx;
+++
+++	/* Only produces output when wolfSSL was built with debugging. */
+++	wolfSSL_SetLoggingCb(debug_cb);
+++	if (level > 0)
+++		wolfSSL_Debugging_ON();
+++	else
+++		wolfSSL_Debugging_OFF();
+++}
++diff --git a/ustream-wolfssl.h b/ustream-wolfssl.h
++new file mode 100644
++index 0000000..19f6435
++--- /dev/null
+++++ b/ustream-wolfssl.h
++@@ -0,0 +1,58 @@
+++/*
+++ * ustream-ssl - library for SSL over ustream
+++ *
+++ * Copyright (C) 2026 wolfSSL Inc.
+++ *
+++ * Permission to use, copy, modify, and/or distribute this software for any
+++ * purpose with or without fee is hereby granted, provided that the above
+++ * copyright notice and this permission notice appear in all copies.
+++ *
+++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+++ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+++ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+++ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+++ */
+++
+++#ifndef __USTREAM_WOLFSSL_H
+++#define __USTREAM_WOLFSSL_H
+++
+++#include <wolfssl/options.h>
+++#include <wolfssl/ssl.h>
+++
+++#include <stdbool.h>
+++#include <string.h>
+++
+++/*
+++ * Native wolfSSL backend: only the wolfSSL API is used, so the library does
+++ * not need its OpenSSL compatibility layer (--enable-opensslextra).
+++ */
+++
+++struct ustream_ssl_ctx {
+++	WOLFSSL_CTX *ctx;
+++	bool server;
+++	bool require_validation;
+++	ustream_ssl_debug_cb debug_cb;
+++	void *debug_cb_priv;
+++};
+++
+++void *__ustream_ssl_session_new(struct ustream_ssl_ctx *ctx);
+++void __ustream_ssl_update_peer_cn(struct ustream_ssl *us);
+++
+++static inline char *__ustream_ssl_strerror(int error, char *buffer, int len)
+++{
+++	wolfSSL_ERR_error_string_n(error, buffer, len);
+++	return buffer;
+++}
+++
+++static inline void __ustream_ssl_set_server_name(struct ustream_ssl *us)
+++{
+++#ifdef HAVE_SNI
+++	wolfSSL_UseSNI(us->ssl, WOLFSSL_SNI_HOST_NAME, us->server_name,
+++		       strlen(us->server_name));
+++#endif
+++}
+++
+++#endif
+-- 
+2.47.0
+

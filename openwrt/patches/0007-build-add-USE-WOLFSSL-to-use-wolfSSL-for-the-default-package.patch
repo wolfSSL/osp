@@ -1,0 +1,211 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Hutchings <andrew@wolfssl.com>
+Date: Tue, 27 Oct 2026 16:00:00 +0000
+Subject: [PATCH 7/8] build: add USE_WOLFSSL to use wolfSSL for the default packages
+
+Add a global option that builds the default TLS users with wolfSSL
+instead of mbedTLS, without listing packages by hand:
+
+- target-metadata.pl selects the wolfSSL counterpart of each default
+  package with one (libustream, wpad/hostapd/wpa-supplicant variants,
+  uencrypt, apk) instead of the mbedTLS one; device removals still apply,
+  so devices without Wi-Fi get neither wpad variant
+- tls_packages in rules.mk does the same for make-level package lists:
+  the default package list, per-device root filesystems and the
+  ImageBuilder
+- USE_APK implies apk-wolfssl instead of apk-mbedtls
+- WOLFSSL_MINIMAL is implied, and can be turned off for packages that
+  expect the full-featured library
+
+With the option off, the package selection is unchanged.
+---
+ config/Config-build.in             | 16 +++++++++++++++-
+ include/default-packages.mk        |  2 ++
+ include/image.mk                   |  2 +-
+ package/system/apk/Makefile        |  3 ++-
+ rules.mk                           | 12 ++++++++++++
+ scripts/target-metadata.pl         | 36 ++++++++++++++++++++++++++++++------
+ target/imagebuilder/files/Makefile |  2 +-
+ 7 files changed, 63 insertions(+), 10 deletions(-)
+
+diff --git a/config/Config-build.in b/config/Config-build.in
+index cdc1b5d2bb..2a68198f35 100644
+--- a/config/Config-build.in
++++ b/config/Config-build.in
+@@ -69,10 +69,24 @@ menu "Global build settings"
+ 		default y
+ 
+ 	config USE_APK
+-		imply PACKAGE_apk-mbedtls
++		imply PACKAGE_apk-mbedtls if !USE_WOLFSSL
++		imply PACKAGE_apk-wolfssl if USE_WOLFSSL
+ 		bool "Use APK instead of OPKG to build distribution"
+ 		default y
+ 
++	config USE_WOLFSSL
++		bool "Use wolfSSL instead of mbedTLS for the default packages"
++		imply WOLFSSL_MINIMAL
++		help
++		  Build the default TLS users with wolfSSL: the wolfSSL variants of
++		  libustream, wpad/hostapd, uencrypt and apk replace the mbedTLS
++		  ones a target or device selects by default, and luci-ssl uses
++		  libustream-wolfssl and px5g-wolfssl.
++
++		  This also turns on WOLFSSL_MINIMAL, which builds a wolfSSL library
++		  with only the features selected packages ask for. Turn that off if
++		  you add packages that expect the full-featured library.
++
+ 	config SIGN_EACH_PACKAGE
+ 		bool "Cryptographically sign each package .apk file"
+ 		depends on USE_APK
+diff --git a/include/default-packages.mk b/include/default-packages.mk
+index c964e92a03..45dcd818a1 100644
+--- a/include/default-packages.mk
++++ b/include/default-packages.mk
+@@ -3,3 +3,5 @@ ifneq ($(CONFIG_USE_APK),)
+ else
+   DEFAULT_PACKAGES += opkg
+ endif
++
++DEFAULT_PACKAGES := $(call tls_packages,$(DEFAULT_PACKAGES))
+diff --git a/include/image.mk b/include/image.mk
+index 5b14f6b05f..3732614918 100644
+--- a/include/image.mk
++++ b/include/image.mk
+@@ -589,7 +589,7 @@ define Device/Check/Common
+     endif
+   endif
+   ifdef TARGET_PER_DEVICE_ROOTFS
+-    $$(eval $$(call merge_packages,_PACKAGES,$$(DEVICE_PACKAGES) $$(call DEVICE_EXTRA_PACKAGES,$(1))))
++    $$(eval $$(call merge_packages,_PACKAGES,$$(call tls_packages,$$(DEVICE_PACKAGES)) $$(call DEVICE_EXTRA_PACKAGES,$(1))))
+     ROOTFS_ID/$(1) := $$(if $$(_PROFILE_SET),$$(call mkfs_packages_id,$$(_PACKAGES)))
+     PACKAGES_$$(ROOTFS_ID/$(1)) := $$(_PACKAGES)
+   endif
+diff --git a/package/system/apk/Makefile b/package/system/apk/Makefile
+index 786077f35d..be86d3cedc 100644
+--- a/package/system/apk/Makefile
++++ b/package/system/apk/Makefile
+@@ -35,7 +35,7 @@ define Package/apk-mbedtls
+   $(Package/apk/default)
+   TITLE += (mbedtls)
+   DEPENDS +=+libmbedtls
+-  DEFAULT:=y if USE_APK
++  DEFAULT:=y if USE_APK && !USE_WOLFSSL
+   VARIANT:=mbedtls
+   DEFAULT_VARIANT:=1
+   CONFLICTS:=apk-openssl apk-wolfssl
+@@ -52,6 +52,7 @@ define Package/apk-wolfssl
+   $(Package/apk/default)
+   TITLE += (wolfssl)
+   DEPENDS +=+libwolfssl
++  DEFAULT:=y if USE_APK && USE_WOLFSSL
+   VARIANT:=wolfssl
+   CONFLICTS:=apk-openssl
+ endef
+diff --git a/rules.mk b/rules.mk
+index 64e9291f7d..87b7ba93e0 100644
+--- a/rules.mk
++++ b/rules.mk
+@@ -55,6 +55,18 @@ confvar=$(if $(filter undefined,$(origin $(confvar_key))),$(eval $(confvar_key):
+ ##
+ strip_last=$(patsubst %.$(lastword $(subst .,$(space),$(1))),%,$(1))
+ 
++##@
++# @brief Swap the mbedTLS variants of default packages for their wolfSSL
++# counterparts when CONFIG_USE_WOLFSSL is set; "-" removals are kept.
++#
++# @param 1: Package list.
++##
++TLS_VARIANT_PACKAGES = apk libustream uencrypt \
++	hostapd hostapd-basic wpad wpad-basic wpad-mesh \
++	wpa-supplicant wpa-supplicant-mesh eapol-test
++tls_variant_mbedtls = $(foreach p,$(TLS_VARIANT_PACKAGES),$(p)-mbedtls -$(p)-mbedtls)
++tls_packages = $(if $(CONFIG_USE_WOLFSSL),$(foreach p,$(1),$(if $(filter $(p),$(tls_variant_mbedtls)),$(p:%-mbedtls=%-wolfssl),$(p))),$(1))
++
+ paren_left = (
+ paren_right = )
+ chars_lower = a b c d e f g h i j k l m n o p q r s t u v w x y z
+diff --git a/scripts/target-metadata.pl b/scripts/target-metadata.pl
+index 92575cef87..fa0a7a81ec 100755
+--- a/scripts/target-metadata.pl
++++ b/scripts/target-metadata.pl
+@@ -164,6 +164,30 @@ sub gen_target_config() {
+ 	my @target = parse_target_metadata($file);
+ 	my %defaults;
+ 
++	# Default packages with a wolfSSL counterpart that replaces them when
++	# USE_WOLFSSL is set. Keep in sync with TLS_VARIANT_PACKAGES in rules.mk.
++	my %tls_variant = map { ("$_-mbedtls" => "$_-wolfssl") } qw(
++		apk libustream uencrypt hostapd hostapd-basic wpad wpad-basic
++		wpad-mesh wpa-supplicant wpa-supplicant-mesh eapol-test);
++
++	my $print_select = sub {
++		my ($sym, $pkg, $cond) = @_;
++		my $twin = $tls_variant{$pkg};
++
++		unless ($twin) {
++			print "\tselect $sym$pkg" . ($cond ? " if $cond" : "") . "\n";
++			return;
++		}
++		my $and = $cond ? "$cond && " : "";
++		print "\tselect $sym$pkg if ${and}!USE_WOLFSSL\n";
++		print "\tselect $sym$twin if ${and}USE_WOLFSSL\n";
++	};
++	my $add_default = sub {
++		my ($pkg) = @_;
++		$defaults{$pkg} = 1;
++		$tls_variant{$pkg} and $defaults{$tls_variant{$pkg}} = 1;
++	};
++
+ 	my @target_sort = sort {
+ 		target_name($a) cmp target_name($b);
+ 	} @target;
+@@ -177,7 +201,7 @@ config DEFAULT_TARGET_$target->{conf}
+ 	default y if TARGET_$target->{conf}
+ EOF
+ 		foreach my $pkg (@{$target->{packages}}) {
+-			print "\tselect DEFAULT_$pkg if TARGET_PER_DEVICE_ROOTFS\n";
++			$print_select->("DEFAULT_", $pkg, "TARGET_PER_DEVICE_ROOTFS");
+ 		}
+ 	}
+ 
+@@ -260,8 +284,8 @@ EOF
+ 			$profile->{broken} and print "\tdepends on BROKEN\n";
+ 			my @pkglist = merge_package_lists($target->{packages}, $profile->{packages});
+ 			foreach my $pkg (@pkglist) {
+-				print "\tselect DEFAULT_$pkg\n";
+-				$defaults{$pkg} = 1;
++				$print_select->("DEFAULT_", $pkg);
++				$add_default->($pkg);
+ 			}
+ 			my $help = $profile->{desc};
+ 			if ($help =~ /\w+/) {
+@@ -320,9 +344,9 @@ EOF
+ 			$profile->{broken} and print "\tdepends on BROKEN\n";
+ 			my @pkglist = merge_package_lists($target->{packages}, $profile->{packages});
+ 			foreach my $pkg (@pkglist) {
+-				print "\tselect DEFAULT_$pkg if !TARGET_PER_DEVICE_ROOTFS\n";
+-				print "\tselect MODULE_DEFAULT_$pkg if TARGET_PER_DEVICE_ROOTFS\n";
+-				$defaults{$pkg} = 1;
++				$print_select->("DEFAULT_", $pkg, "!TARGET_PER_DEVICE_ROOTFS");
++				$print_select->("MODULE_DEFAULT_", $pkg, "TARGET_PER_DEVICE_ROOTFS");
++				$add_default->($pkg);
+ 			}
+ 
+ 			print <<EOF;
+diff --git a/target/imagebuilder/files/Makefile b/target/imagebuilder/files/Makefile
+index 271a30d230..76cc2de535 100644
+--- a/target/imagebuilder/files/Makefile
++++ b/target/imagebuilder/files/Makefile
+@@ -152,7 +152,7 @@ _call_info: FORCE
+ 	echo 'Available Profiles:'
+ 	echo; $(PROFILE_LIST)
+ 
+-BUILD_PACKAGES:=$(sort $(DEFAULT_PACKAGES) $($(USER_PROFILE)_PACKAGES) kernel)
++BUILD_PACKAGES:=$(sort $(DEFAULT_PACKAGES) $(call tls_packages,$($(USER_PROFILE)_PACKAGES)) kernel)
+ # "-pkgname" in the package list means remove "pkgname" from the package list
+ BUILD_PACKAGES:=$(filter-out $(filter -%,$(BUILD_PACKAGES)) $(patsubst -%,%,$(filter -%,$(BUILD_PACKAGES))),$(BUILD_PACKAGES))
+ BUILD_PACKAGES:=$(USER_PACKAGES) $(BUILD_PACKAGES)
+-- 
+2.47.0
+

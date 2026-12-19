@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Hutchings <andrew@wolfssl.com>
+Date: Tue, 27 Oct 2026 16:00:00 +0000
+Subject: [PATCH] luci-ssl: follow USE_WOLFSSL, add luci-ssl-wolfssl
+
+Add a luci-ssl-wolfssl collection (libustream-wolfssl, px5g-wolfssl)
+alongside luci-ssl-openssl.
+
+Make luci-ssl pick its libustream and px5g packages by the OpenWrt
+USE_WOLFSSL option, so selecting it in a wolfSSL build does not pull the
+mbedTLS variants back in. Without USE_WOLFSSL it is unchanged.
+---
+diff --git a/collections/luci-ssl-wolfssl/Makefile b/collections/luci-ssl-wolfssl/Makefile
+new file mode 100644
+index 0000000..0366e97
+--- /dev/null
++++ b/collections/luci-ssl-wolfssl/Makefile
+@@ -0,0 +1,25 @@
++#
++# Copyright (C) 2026 The LuCI Team
++#
++# This is free software, licensed under the Apache License, Version 2.0 .
++#
++
++include $(TOPDIR)/rules.mk
++
++LUCI_TYPE:=col
++LUCI_BASENAME:=ssl-wolfssl
++
++LUCI_TITLE:=LuCI with HTTPS support (wolfSSL as SSL backend)
++LUCI_DESCRIPTION:=LuCI with wolfSSL as the SSL backend (libustream-wolfssl), \
++ with px5g-wolfssl for uhttpd key and certificate generation.
++
++LUCI_DEPENDS:=+luci-light \
++	+libustream-wolfssl \
++	+px5g-wolfssl \
++	+luci-app-package-manager
++
++PKG_LICENSE:=Apache-2.0
++
++include ../../luci.mk
++
++# call BuildPackage - OpenWrt buildroot signature
+diff --git a/collections/luci-ssl/Makefile b/collections/luci-ssl/Makefile
+index 6c89b6a..dcc5560 100644
+--- a/collections/luci-ssl/Makefile
++++ b/collections/luci-ssl/Makefile
+@@ -9,10 +9,14 @@ include $(TOPDIR)/rules.mk
+ LUCI_TYPE:=col
+ LUCI_BASENAME:=ssl
+ 
+-LUCI_TITLE:=LuCI with HTTPS support (mbedtls as SSL backend)
++LUCI_TITLE:=LuCI with HTTPS support (default SSL backend)
++LUCI_DESCRIPTION:=LuCI with HTTPS support using the TLS library of the \
++ default packages: mbedTLS, or wolfSSL when the build uses it (USE_WOLFSSL).
+ LUCI_DEPENDS:=+luci-light \
+-	+libustream-mbedtls \
+-	+px5g-mbedtls \
++	+!USE_WOLFSSL:libustream-mbedtls \
++	+!USE_WOLFSSL:px5g-mbedtls \
++	+USE_WOLFSSL:libustream-wolfssl \
++	+USE_WOLFSSL:px5g-wolfssl \
+ 	+luci-app-package-manager
+ 
+ PKG_LICENSE:=Apache-2.0
+-- 
+2.47.0
+

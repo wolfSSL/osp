@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Hutchings <andrew@wolfssl.com>
+Date: Tue, 27 Oct 2026 16:00:00 +0000
+Subject: [PATCH 3/8] hostapd: let the basic wolfSSL variants use a minimal wolfSSL
+
+wpad-basic-wolfssl selected the full WPAS feature set (OCSP, DH, session
+tickets, ...), which only the EAP-capable variants need. Have the basic
+variants select WOLFSSL_HAS_WPA_BASIC and ARC4 instead, and make
+hostapd-wolfssl, which has an EAP server, select the full set.
+
+crypto_wolfssl.c used MD4 and DH unconditionally although only MSCHAP,
+WPS, IKEv2 and EAP-EKE need them; guard them like RC4 and DES3 already are
+so a library without them can be used.
+---
+ package/network/services/hostapd/Config.in         | 11 +++++-
+ ...wolfssl-allow-building-without-MD4-and-DH.patch | 43 ++++++++++++++++++++++
+ 2 files changed, 53 insertions(+), 1 deletion(-)
+
+diff --git a/package/network/services/hostapd/Config.in b/package/network/services/hostapd/Config.in
+index 742cd78a14..7fb08d84fc 100644
+--- a/package/network/services/hostapd/Config.in
++++ b/package/network/services/hostapd/Config.in
+@@ -21,8 +21,8 @@ config WPA_WOLFSSL
+ 	bool
+ 	default PACKAGE_wpa-supplicant-wolfssl ||\
+ 	        PACKAGE_wpad-wolfssl ||\
+-	        PACKAGE_wpad-basic-wolfssl || \
+ 	        PACKAGE_wpad-mesh-wolfssl ||\
++	        PACKAGE_hostapd-wolfssl ||\
+ 	        PACKAGE_eapol-test-wolfssl
+ 	select WOLFSSL_HAS_AES_CCM
+ 	select WOLFSSL_HAS_ARC4
+@@ -31,6 +31,15 @@ config WPA_WOLFSSL
+ 	select WOLFSSL_HAS_SESSION_TICKET
+ 	select WOLFSSL_HAS_WPAS
+ 
++# The basic variants have no EAP, so they only need the WPA crypto primitives,
++# not the TLS support above.
++config WPA_WOLFSSL_BASIC
++	bool
++	default PACKAGE_wpad-basic-wolfssl ||\
++	        PACKAGE_hostapd-basic-wolfssl
++	select WOLFSSL_HAS_ARC4
++	select WOLFSSL_HAS_WPA_BASIC
++
+ config DRIVER_11AC_SUPPORT
+ 	bool
+ 	default n
+diff --git a/package/network/services/hostapd/patches/145-wolfssl-allow-building-without-MD4-and-DH.patch b/package/network/services/hostapd/patches/145-wolfssl-allow-building-without-MD4-and-DH.patch
+new file mode 100644
+index 0000000000..5b0658f229
+--- /dev/null
++++ b/package/network/services/hostapd/patches/145-wolfssl-allow-building-without-MD4-and-DH.patch
+@@ -0,0 +1,43 @@
++From: Andrew Hutchings <andrew@wolfssl.com>
++Subject: [PATCH] wolfSSL: allow building without MD4 and DH
++
++md4_vector() is only used by MSCHAP and crypto_dh_init() and
++crypto_dh_derive_secret() only by WPS, IKEv2 and EAP-EKE. Guard them with
++wolfSSL's NO_MD4 and NO_DH, as is already done for RC4 and DES3, so that
++builds without EAP can use a wolfSSL library that leaves those algorithms
++out.
++
++--- a/src/crypto/crypto_wolfssl.c
+++++ b/src/crypto/crypto_wolfssl.c
++@@ -158,6 +158,7 @@
++ 
++ #ifndef CONFIG_FIPS
++ 
+++#ifndef NO_MD4
++ int md4_vector(size_t num_elem, const u8 *addr[], const size_t *len, u8 *mac)
++ {
++ 	Md4 md4;
++@@ -175,6 +176,7 @@
++ 
++ 	return 0;
++ }
+++#endif /* NO_MD4 */
++ 
++ 
++ int md5_vector(size_t num_elem, const u8 *addr[], const size_t *len, u8 *mac)
++@@ -1073,6 +1075,7 @@
++ #endif /* CONFIG_WPS */
++ 
++ 
+++#ifndef NO_DH
++ int crypto_dh_init(u8 generator, const u8 *prime, size_t prime_len, u8 *privkey,
++ 		   u8 *pubkey)
++ {
++@@ -1153,6 +1156,7 @@
++ 	os_free(dh);
++ 	return ret;
++ }
+++#endif /* NO_DH */
++ 
++ 
++ #ifdef CONFIG_FIPS
+-- 
+2.47.0
+

@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Andrew Hutchings <andrew@wolfssl.com>
+Date: Wed, 28 Oct 2026 08:28:19 +0000
+Subject: [PATCH 8/8] wolfssl: add a choice of ECC code, fast P-256 by default
+
+With WOLFSSL_MINIMAL the library uses wolfSSL's generic ECC code, which on
+a 650 MHz MIPS 24Kc takes 42 ms for a P-256 signature: three times slower
+than mbedTLS, and most of the time of a TLS 1.3 handshake to uhttpd with
+its EC certificate.
+
+Add a choice between the generic code, wolfSSL's single precision (SP)
+code for P-256 (the default), and SP code for P-256, P-384 and P-521. On
+the GL-AR300M16, fast P-256 takes P-256 signing from 42 ms to 4.5 ms and
+verification from 28 ms to 7.3 ms, and TLS 1.3 handshakes to uhttpd from
+53 ms to 16 ms (mbedTLS: 74 ms), for 29,496 bytes more library (xz).
+
+On aarch64, wolfSSL's configure only turns its SP assembly on by itself
+with --enable-sp-math, so with sp-math-all the SP code is compiled from
+C. Pass --enable-sp-asm there when a fast option is chosen: on a
+Raspberry Pi 5 that takes P-256 signing from 0.18 ms to 0.063 ms and
+verification from 0.41 ms to 0.17 ms, for 133,976 bytes more library
+(xz).
+
+Two wolfSSL patches go with it:
+- 110: sp_int leaves out its fixed size 256/384-bit multiply and square
+  routines whenever SP ECC is built, which makes generic P-384 19% slower
+  with SP code for P-256 only. Keep them with sp-math-all.
+- 111: with sp-math-all, wc_ecc_mulmod() never uses the SP code, so
+  hostapd's WPA3-SAE did not benefit (and was slower than with the
+  generic build). Use it when the curve is one the SP code implements.
+  SAE with P-256 then takes 162 ms per connection instead of 363 ms
+  (mbedTLS: 290 ms), and 52 ms of AP CPU instead of 185 ms.
+---
+ package/libs/wolfssl/Config.in                     |  37 ++++++
+ package/libs/wolfssl/Makefile                      |  19 ++-
+ ...-fixed-size-ECC-routines-with-sp-math-all.patch |  91 ++++++++++++++
+ ...SP-code-in-wc_ecc_mulmod-with-sp-math-all.patch | 131 +++++++++++++++++++++
+ 4 files changed, 277 insertions(+), 1 deletion(-)
+
+diff --git a/package/libs/wolfssl/Config.in b/package/libs/wolfssl/Config.in
+index 4fdb912fc3..fceaea6a43 100644
+--- a/package/libs/wolfssl/Config.in
++++ b/package/libs/wolfssl/Config.in
+@@ -29,6 +29,43 @@ config WOLFSSL_HAS_ERRORSTRINGS
+ 	  Human-readable error messages. Without them, errors are logged as
+ 	  numbers only.
+ 
++choice
++	prompt "Elliptic curve (ECC) code"
++	depends on WOLFSSL_MINIMAL
++	default WOLFSSL_ECC_SP_P256
++	help
++	  Code for the NIST curves P-256, P-384 and P-521, used for ECDSA
++	  certificates and signatures, ECDHE in TLS, and WPA3-SAE and OWE in
++	  hostapd/wpa_supplicant. X25519 is not affected.
++
++	  On aarch64 the fast options use wolfSSL's ARM64 assembly, which is
++	  2-3x faster again for P-256 and takes more flash: about 135 KB more
++	  (compressed) than the C code for P-256 alone.
++
++config WOLFSSL_ECC_GENERIC
++	bool "Generic (smallest)"
++	help
++	  wolfSSL's generic ECC code for all curves, built on its big integer
++	  library. Smallest, but slow: on a 650 MHz MIPS 24Kc a P-256
++	  signature takes about 42 ms.
++
++config WOLFSSL_ECC_SP_P256
++	bool "Fast P-256"
++	help
++	  wolfSSL's single precision (SP) code for P-256, the curve used by
++	  default for ECDSA certificates, WPA3-SAE and OWE, with precomputed
++	  tables for the base point. About 9x faster signing and 4x faster
++	  verification and key agreement than the generic code, for about
++	  30 KB more flash. P-384 and P-521 use the generic code.
++
++config WOLFSSL_ECC_SP_ALL
++	bool "Fast P-256, P-384 and P-521"
++	help
++	  SP code for all three curves, for about 110 KB more flash than the
++	  generic code.
++
++endchoice
++
+ config WOLFSSL_HAS_AES_CCM
+ 	bool "Include AES-CCM support"
+ 	default y if !WOLFSSL_MINIMAL
+diff --git a/package/libs/wolfssl/Makefile b/package/libs/wolfssl/Makefile
+index 8402a34d88..faffaf83ba 100644
+--- a/package/libs/wolfssl/Makefile
++++ b/package/libs/wolfssl/Makefile
+@@ -47,7 +47,9 @@ PKG_CONFIG_DEPENDS:=\
+ 	CONFIG_WOLFSSL_HAS_ERRORSTRINGS \
+ 	CONFIG_WOLFSSL_HAS_OPENSSL_EXTRA \
+ 	CONFIG_WOLFSSL_HAS_KEYGEN \
+-	CONFIG_WOLFSSL_HAS_WPA_BASIC
++	CONFIG_WOLFSSL_HAS_WPA_BASIC \
++	CONFIG_WOLFSSL_ECC_SP_P256 \
++	CONFIG_WOLFSSL_ECC_SP_ALL
+ 
+ PKG_ABI_VERSION:=$(PKG_VERSION).$(call version_abbrev,$(call confvar,$(PKG_CONFIG_DEPENDS)))
+ 
+@@ -181,6 +183,21 @@ CONFIGURE_ARGS += --enable-aeskeywrap --enable-cmac --enable-md5 --enable-compke
+ 	--enable-pwdbased
+ TARGET_CFLAGS += -DWOLFSSL_PUBLIC_MP -DWOLFSSL_PUBLIC_ECC_ADD_DBL
+ endif
++
++ifdef CONFIG_WOLFSSL_ECC_SP_P256
++CONFIGURE_ARGS += --enable-sp=ec256
++endif
++ifdef CONFIG_WOLFSSL_ECC_SP_ALL
++CONFIGURE_ARGS += --enable-sp=ec256,ec384,ec521
++endif
++# configure only turns the SP assembly on by itself with --enable-sp-math;
++# with the default sp-math-all the SP code is compiled from C. On aarch64
++# the assembly makes P-256 2-3x faster.
++ifdef CONFIG_aarch64
++ifneq ($(CONFIG_WOLFSSL_ECC_SP_P256)$(CONFIG_WOLFSSL_ECC_SP_ALL),)
++CONFIGURE_ARGS += --enable-sp-asm
++endif
++endif
+ else
+ # --enable-stunnel needed for OpenSSL API compatibility bits
+ CONFIGURE_ARGS += \
+diff --git a/package/libs/wolfssl/patches/110-sp_int-keep-fixed-size-ECC-routines-with-sp-math-all.patch b/package/libs/wolfssl/patches/110-sp_int-keep-fixed-size-ECC-routines-with-sp-math-all.patch
+new file mode 100644
+index 0000000000..c663737512
+--- /dev/null
++++ b/package/libs/wolfssl/patches/110-sp_int-keep-fixed-size-ECC-routines-with-sp-math-all.patch
+@@ -0,0 +1,91 @@
++From: Andrew Hutchings <andrew@wolfssl.com>
++Subject: sp_int: keep the fixed size ECC routines with sp-math-all
++
++sp_int.c has fixed size multiply and square routines for 256-bit and
++384-bit numbers that speed up the generic ECC code. They are left out
++whenever WOLFSSL_HAVE_SP_ECC is defined. With WOLFSSL_SP_MATH_ALL the
++generic code still works on numbers of those sizes: for curves the SP code
++does not implement, and for callers of the public mp API such as hostapd's
++WPA3-SAE. On MIPS32 with SP code for P-256 only, generic P-384 becomes 19%
++slower without them and SAE hunting-and-pecking 8% slower.
++
++Keep them with WOLFSSL_SP_MATH_ALL.
++
++--- a/wolfcrypt/src/sp_int.c
+++++ b/wolfcrypt/src/sp_int.c
++@@ -9561,7 +9561,8 @@
++ #endif
++ 
++ #ifndef WOLFSSL_SP_SMALL
++-#if !defined(WOLFSSL_HAVE_SP_ECC) && defined(HAVE_ECC)
+++#if defined(HAVE_ECC) && (!defined(WOLFSSL_HAVE_SP_ECC) || \
+++    defined(WOLFSSL_SP_MATH_ALL))
++ #if (SP_WORD_SIZE == 64 && SP_INT_BITS >= 256)
++ #ifndef SQR_MUL_ASM
++ /* Multiply a by b and store in r: r = a * b
++@@ -10257,7 +10258,7 @@
++ }
++ #endif /* SQR_MUL_ASM */
++ #endif /* SP_WORD_SIZE == 32 */
++-#endif /* !WOLFSSL_HAVE_SP_ECC && HAVE_ECC */
+++#endif /* HAVE_ECC && (!WOLFSSL_HAVE_SP_ECC || WOLFSSL_SP_MATH_ALL) */
++ 
++ #if defined(SQR_MUL_ASM) && (defined(WOLFSSL_SP_INT_LARGE_COMBA) || \
++     (!defined(WOLFSSL_SP_MATH) && defined(WOLFCRYPT_HAVE_SAKKE) && \
++@@ -12203,7 +12204,8 @@
++         }
++         else
++ #ifndef WOLFSSL_SP_SMALL
++-#if !defined(WOLFSSL_HAVE_SP_ECC) && defined(HAVE_ECC)
+++#if defined(HAVE_ECC) && (!defined(WOLFSSL_HAVE_SP_ECC) || \
+++    defined(WOLFSSL_SP_MATH_ALL))
++ #if (SP_WORD_SIZE == 64 && SP_INT_BITS >= 256)
++         if ((a->used == 4) && (b->used == 4)) {
++             err = _sp_mul_4(a, b, r);
++@@ -12234,7 +12236,7 @@
++         else
++ #endif /* SQR_MUL_ASM */
++ #endif /* SP_WORD_SIZE == 32 */
++-#endif /* !WOLFSSL_HAVE_SP_ECC && HAVE_ECC */
+++#endif /* HAVE_ECC && (!WOLFSSL_HAVE_SP_ECC || WOLFSSL_SP_MATH_ALL) */
++ #if defined(SQR_MUL_ASM) && (defined(WOLFSSL_SP_INT_LARGE_COMBA) || \
++     (!defined(WOLFSSL_SP_MATH) && defined(WOLFCRYPT_HAVE_SAKKE) && \
++     (SP_WORD_SIZE == 64)))
++@@ -15324,7 +15326,8 @@
++ #endif /* !WOLFSSL_SP_MATH || !WOLFSSL_SP_SMALL */
++ 
++ #ifndef WOLFSSL_SP_SMALL
++-#if !defined(WOLFSSL_HAVE_SP_ECC) && defined(HAVE_ECC)
+++#if defined(HAVE_ECC) && (!defined(WOLFSSL_HAVE_SP_ECC) || \
+++    defined(WOLFSSL_SP_MATH_ALL))
++ #if (SP_WORD_SIZE == 64 && SP_INT_BITS >= 256)
++ #ifndef SQR_MUL_ASM
++ /* Square a and store in r. r = a * a
++@@ -15928,7 +15931,7 @@
++ }
++ #endif /* SQR_MUL_ASM */
++ #endif /* SP_WORD_SIZE == 32 */
++-#endif /* !WOLFSSL_HAVE_SP_ECC && HAVE_ECC */
+++#endif /* HAVE_ECC && (!WOLFSSL_HAVE_SP_ECC || WOLFSSL_SP_MATH_ALL) */
++ 
++ #if defined(SQR_MUL_ASM) && (defined(WOLFSSL_SP_INT_LARGE_COMBA) || \
++     (!defined(WOLFSSL_SP_MATH) && defined(WOLFCRYPT_HAVE_SAKKE) && \
++@@ -17428,7 +17431,8 @@
++         }
++     else
++ #ifndef WOLFSSL_SP_SMALL
++-#if !defined(WOLFSSL_HAVE_SP_ECC) && defined(HAVE_ECC)
+++#if defined(HAVE_ECC) && (!defined(WOLFSSL_HAVE_SP_ECC) || \
+++    defined(WOLFSSL_SP_MATH_ALL))
++ #if (SP_WORD_SIZE == 64 && SP_INT_BITS >= 256)
++         if (a->used == 4) {
++             err = _sp_sqr_4(a, r);
++@@ -17459,7 +17463,7 @@
++         else
++ #endif /* SQR_MUL_ASM */
++ #endif /* SP_WORD_SIZE == 32 */
++-#endif /* !WOLFSSL_HAVE_SP_ECC && HAVE_ECC */
+++#endif /* HAVE_ECC && (!WOLFSSL_HAVE_SP_ECC || WOLFSSL_SP_MATH_ALL) */
++ #if defined(SQR_MUL_ASM) && (defined(WOLFSSL_SP_INT_LARGE_COMBA) || \
++     (!defined(WOLFSSL_SP_MATH) && defined(WOLFCRYPT_HAVE_SAKKE) && \
++     (SP_WORD_SIZE == 64)))
+diff --git a/package/libs/wolfssl/patches/111-ecc-use-SP-code-in-wc_ecc_mulmod-with-sp-math-all.patch b/package/libs/wolfssl/patches/111-ecc-use-SP-code-in-wc_ecc_mulmod-with-sp-math-all.patch
+new file mode 100644
+index 0000000000..c80c12db91
+--- /dev/null
++++ b/package/libs/wolfssl/patches/111-ecc-use-SP-code-in-wc_ecc_mulmod-with-sp-math-all.patch
+@@ -0,0 +1,131 @@
++From: Andrew Hutchings <andrew@wolfssl.com>
++Subject: ecc: use the SP code in wc_ecc_mulmod() with sp-math-all
++
++With WOLFSSL_SP_MATH_ALL, wc_ecc_mulmod_ex() always uses the generic code;
++only WOLFSSL_SP_MATH builds dispatch it to the SP code. wolfSSL's own key,
++sign, verify and shared secret functions reach the SP code another way, but
++callers of the public point API do not: hostapd/wpa_supplicant's WPA3-SAE
++then run their point multiplications on the generic code even when SP code
++for the curve is built in.
++
++Use the SP code when the curve, identified by its prime and a (other curves
++of the same size may be compiled in), is one it implements and the result
++is mapped back to affine coordinates.
++
++--- a/wolfcrypt/src/ecc.c
+++++ b/wolfcrypt/src/ecc.c
++@@ -3785,7 +3785,100 @@
++ }
++ #endif /* WOLFSSL_SMALL_STACK_CACHE */
++ #endif /* !WOLFSSL_SP_MATH */
+++
+++#if defined(WOLFSSL_HAVE_SP_ECC) && !defined(WOLFSSL_SP_MATH)
+++/* Point multiplication with the SP code for callers of wc_ecc_mulmod() and
+++ * wc_ecc_mulmod_ex() (hostapd's SAE, for example) when the curve is one the SP
+++ * code implements. Only the modulus and a are given, so the curve is
+++ * identified by both, as other curves of the same size may be compiled in.
+++ * Only when mapping back to affine coordinates, as otherwise the result is
+++ * expected in the generic code's representation.
+++ *
+++ * Returns NOT_COMPILED_IN when the SP code does not apply.
+++ */
+++static int ecc_sp_mulmod(const mp_int* k, ecc_point* G, ecc_point* R,
+++                         mp_int* a, mp_int* modulus, int map, void* heap)
+++{
+++    DECL_MP_INT_SIZE_DYN(t, mp_bitsused(modulus), MAX_ECC_BITS_USE);
+++    int bits = mp_count_bits(modulus);
+++    int curveId;
+++    int idx;
+++    int err;
+++
+++    if (!map || a == NULL || MP_BITS_OVER_MAX(bits, MAX_ECC_BITS_USE)) {
+++        return NOT_COMPILED_IN;
+++    }
+++    switch (bits) {
+++#ifndef WOLFSSL_SP_NO_256
+++    case 256:
+++        curveId = ECC_SECP256R1;
+++        break;
+++#endif
+++#ifdef WOLFSSL_SP_384
+++    case 384:
+++        curveId = ECC_SECP384R1;
+++        break;
+++#endif
+++#ifdef WOLFSSL_SP_521
+++    case 521:
+++        curveId = ECC_SECP521R1;
+++        break;
+++#endif
+++    default:
+++        return NOT_COMPILED_IN;
+++    }
+++    if (mp_count_bits(k) > bits) {
+++        return NOT_COMPILED_IN;
+++    }
+++    idx = wc_ecc_get_curve_idx(curveId);
+++    if (idx < 0) {
+++        return NOT_COMPILED_IN;
+++    }
+++
+++    NEW_MP_INT_SIZE(t, bits, heap, DYNAMIC_TYPE_ECC);
+++#ifdef MP_INT_SIZE_CHECK_NULL
+++    if (t == NULL) {
+++        return MEMORY_E;
+++    }
+++#endif
+++    err = INIT_MP_INT_SIZE(t, bits);
+++    if (err == MP_OKAY) {
+++        err = mp_read_radix(t, ecc_sets[idx].prime, MP_RADIX_HEX);
+++    }
+++    if ((err == MP_OKAY) && (mp_cmp(t, modulus) != MP_EQ)) {
+++        err = NOT_COMPILED_IN;
+++    }
+++    if (err == MP_OKAY) {
+++        err = mp_read_radix(t, ecc_sets[idx].Af, MP_RADIX_HEX);
+++    }
+++    if ((err == MP_OKAY) && (mp_cmp(t, a) != MP_EQ)) {
+++        err = NOT_COMPILED_IN;
+++    }
+++    mp_clear(t);
+++    FREE_MP_INT_SIZE(t, heap, DYNAMIC_TYPE_ECC);
+++    if (err != MP_OKAY) {
+++        return err;
+++    }
++ 
+++    switch (bits) {
+++#ifndef WOLFSSL_SP_NO_256
+++    case 256:
+++        return sp_ecc_mulmod_256(k, G, R, map, heap);
+++#endif
+++#ifdef WOLFSSL_SP_384
+++    case 384:
+++        return sp_ecc_mulmod_384(k, G, R, map, heap);
+++#endif
+++#ifdef WOLFSSL_SP_521
+++    case 521:
+++        return sp_ecc_mulmod_521(k, G, R, map, heap);
+++#endif
+++    default:
+++        return NOT_COMPILED_IN;
+++    }
+++}
+++#endif /* WOLFSSL_HAVE_SP_ECC && !WOLFSSL_SP_MATH */
+++
++ #if !defined(WOLFSSL_SP_MATH) || !defined(FP_ECC)
++ /**
++    Perform a point multiplication
++@@ -3833,6 +3926,13 @@
++        goto exit;
++    }
++ 
+++#if defined(WOLFSSL_HAVE_SP_ECC) && !defined(WOLFSSL_SP_MATH)
+++   err = ecc_sp_mulmod(k, G, R, a, modulus, map, heap);
+++   if (err != WC_NO_ERR_TRACE(NOT_COMPILED_IN)) {
+++       return err;
+++   }
+++#endif
+++
++ #ifdef WOLFSSL_SMALL_STACK_CACHE
++    key = (ecc_key *)XMALLOC(sizeof(*key), heap, DYNAMIC_TYPE_ECC);
++    if (key == NULL) {
+-- 
+2.54.0 (Apple Git-157)
+
