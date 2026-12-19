@@ -317,8 +317,9 @@ are not a sizing figure for other hardware.
 
 ## Limitations
 
-- The driver handles AES-GCM and AES-CBC without integrity. ESP with AES-CBC
-  and HMAC, AH and AES-GMAC are not supported, and with the tunable set, those
+- The driver supports AES-GCM, which has its own integrity check. It supports
+  AES-CBC only without integrity, so ESP with AES-CBC and HMAC is not
+  supported, and neither are AH and AES-GMAC. With the tunable set, those
   tunnels do not come up. IPComp also stops working with the tunable, because
   only FreeBSD's software crypto implements it.
 - Only the ESP packet crypto runs in the kernel module. Key exchange (IKE)
