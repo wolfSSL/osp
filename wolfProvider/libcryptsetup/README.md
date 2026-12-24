@@ -26,3 +26,9 @@ of bounds or not supported crypto. examples include: `ripemd160`, `whirlpool`,
 `blake2b-512`, `blake2s-256`, `stribog512`, `kuznyechik`, `argon2i`, `argon2id`,
 and `pbkdf2`. It is pinned to `v2.6.1` and will not apply to 2.7.x or later, so
 use the routing patch above for deployments.
+
+wolfCrypt FIPS refuses an HMAC key under 112 bits (14 bytes). The HMAC test
+in `tests/crypto-vectors.c` therefore lets `crypt_hmac_init()` fail for a key
+under 14 bytes, which is vector 01 with the 4-byte key `Jefe`. If the key is
+accepted, as it is without FIPS, the vector is still checked. No HMAC vector
+is removed.

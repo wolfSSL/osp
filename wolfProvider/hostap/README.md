@@ -14,8 +14,17 @@ and:
 - runs the WPA2-Enterprise tests against hostapd's own EAP server, since
   RADIUS needs MD5;
 - gives `ap_wpa2_psk`, `ap_wpa2_ptk_rekey` and the cipher tests a
-  16-character passphrase, since FIPS v5.2.4 refuses PBKDF2 passwords under
-  14 bytes;
+  16-character passphrase and an 18-character SSID. WPA2-PSK runs PBKDF2 with
+  the passphrase as password and the SSID as salt: FIPS v5.2.4 refuses a
+  password under 14 bytes and the v7 module refuses a salt under 16 bytes.
+  The same limits apply to any network whose key comes from a passphrase;
+- with `CONFIG_TLS=openssl`, gives an SAE salt under 14 bytes to HKDF-Extract
+  (`EVP_KDF` "HKDF") in place of HMAC: the two MAC addresses in
+  hunting-and-pecking and a short SSID in hash-to-element. wolfCrypt FIPS
+  refuses an HMAC key under 112 bits (14 bytes); the v7 module takes such a
+  salt in HKDF-Extract and FIPS v5.2.4 does not, so on v5.2.4 SAE needs
+  hash-to-element and an SSID of 14 or more characters;
+- gives `sae_password_id_only` a 20-character SSID for that reason;
 - moves nine `ap_wpa2_eap_fast_*` tests (`pac_file`, `binary_pac`,
   `binary_pac_errors`, `text_pac_errors`, `pac_truncate`, `pac_refresh`,
   `pac_lifetime`, `server_oom`, `prov`) from MSCHAPv2 (MD4, DES) to GTC with

@@ -128,7 +128,7 @@ index 6dc8004..3aff32d 100755
  [ $(id -u) != 0 ] && skip "WARNING: You must be root to run this test, test skipped."
  [ -z "$LOOPDEV" ] && skip "WARNING: Cannot find free loop device, test skipped."
 diff --git a/tests/crypto-vectors.c b/tests/crypto-vectors.c
-index ae8dd68..1aafc54 100644
+index ae8dd68..ef73364 100644
 --- a/tests/crypto-vectors.c
 +++ b/tests/crypto-vectors.c
 @@ -26,6 +26,7 @@
@@ -373,6 +373,22 @@ index ae8dd68..1aafc54 100644
  				printf("[%s N/A]", vector->out[j].name);
  				continue;
  			}
+@@ -1186,8 +1152,14 @@ static int hmac_test(void)
+ 			crypt_backend_memzero(result, sizeof(result));
+ 			printf("[%s]", vector->out[j].name);
+ 
+-			if (crypt_hmac_init(&hmac, vector->out[j].name, vector->key, vector->key_length))
++			if (crypt_hmac_init(&hmac, vector->out[j].name, vector->key, vector->key_length)) {
++				/* wolfCrypt FIPS refuses an HMAC key under 112 bits */
++				if (vector->key_length < 14) {
++					printf("[short key refused]");
++					continue;
++				}
+ 				return EXIT_FAILURE;
++			}
+ 
+ 			r = crypt_hmac_write(hmac, vector->data, vector->data_length);
+ 			if (!r)
 diff --git a/tests/fvault2-compat-test b/tests/fvault2-compat-test
 index 45022d2..165e891 100755
 --- a/tests/fvault2-compat-test

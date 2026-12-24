@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index c41de28..7943bbe 100644
+index c41de28e0..7943bbe68 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -44,11 +44,16 @@ option(USE_HIDAPI        "Use hidapi as the HID backend"           OFF)
@@ -20,7 +20,7 @@ index c41de28..7943bbe 100644
  	set(_FIDO2_LIBRARY fido2_shared)
  elseif(BUILD_STATIC_LIBS)
 diff --git a/regress/CMakeLists.txt b/regress/CMakeLists.txt
-index 246bffa..9103ee5 100644
+index 246bffa17..9103ee5b6 100644
 --- a/regress/CMakeLists.txt
 +++ b/regress/CMakeLists.txt
 @@ -43,7 +43,14 @@ endif()
@@ -39,3 +39,55 @@ index 246bffa..9103ee5 100644
  add_regress_test(regress_es256 es256.c ${_FIDO2_LIBRARY})
  add_regress_test(regress_es384 es384.c ${_FIDO2_LIBRARY})
  add_regress_test(regress_rs256 rs256.c ${_FIDO2_LIBRARY})
+diff --git a/regress/cred.c b/regress/cred.c
+index 00c555efb..87ccabaa7 100644
+--- a/regress/cred.c
++++ b/regress/cred.c
+@@ -16,6 +16,11 @@
+ 
+ #include <fido.h>
+ 
++#ifdef HAVE_FIPS
++#include <openssl/evp.h>
++#include <openssl/rsa.h>
++#endif
++
+ static int fake_dev_handle;
+ 
+ static const unsigned char cdh[32] = {
+@@ -2623,11 +2628,35 @@ attestation_object(void)
+ 	free(attobj);
+ }
+ 
++#ifdef HAVE_FIPS
++/* wolfProvider refuses SHA-1 signature verification on FIPS v7, not on v5 */
++static bool
++sha1_verify_refused(void)
++{
++	EVP_PKEY	*pkey;
++	EVP_PKEY_CTX	*pctx = NULL;
++	bool		 refused = false;
++
++	if ((pkey = EVP_RSA_gen(2048)) != NULL &&
++	    (pctx = EVP_PKEY_CTX_new(pkey, NULL)) != NULL &&
++	    EVP_PKEY_verify_init(pctx) == 1)
++		refused = EVP_PKEY_CTX_set_signature_md(pctx, EVP_sha1()) != 1;
++
++	EVP_PKEY_CTX_free(pctx);
++	EVP_PKEY_free(pkey);
++
++	return (refused);
++}
++#endif
++
+ int
+ main(void)
+ {
+ 	bool xfail = getenv("FIDO_REGRESS_RS1_XFAIL") != NULL;
+ 
++#ifdef HAVE_FIPS
++	xfail = xfail || sha1_verify_refused();
++#endif
+ 	fido_init(0);
+ 
+ 	empty_cred();
