@@ -1,5 +1,5 @@
 diff --git a/src/options.c b/src/options.c
-index e1149a4..c8d6632 100644
+index e1149a4f8..c8d663216 100644
 --- a/src/options.c
 +++ b/src/options.c
 @@ -38,7 +38,7 @@
@@ -12,7 +12,7 @@ index e1149a4..c8d6632 100644
  #define DEFAULT_CURVES "prime256v1"
  #endif /* OpenSSL version >= 1.1.1 */
 diff --git a/tests/certs/maketestcert.sh b/tests/certs/maketestcert.sh
-index 3c4f8b5..4f9a557 100755
+index 3c4f8b5fe..3667f09ce 100755
 --- a/tests/certs/maketestcert.sh
 +++ b/tests/certs/maketestcert.sh
 @@ -9,6 +9,13 @@ cd "${result_path}"
@@ -29,16 +29,17 @@ index 3c4f8b5..4f9a557 100755
  # create new psk secrets
  gen_psk () {
    tr -c -d 'A-Za-z0-9' </dev/urandom 2>> "maketestcert.log" | head -c 50 > tmp/psk.txt
-@@ -90,7 +97,7 @@ cat tmp/server_cert.pem >> tmp/PeerCerts.pem 2>> "maketestcert.log"
+@@ -90,7 +97,8 @@ cat tmp/server_cert.pem >> tmp/PeerCerts.pem 2>> "maketestcert.log"
  cat demoCA/server.key >> tmp/server_cert.pem 2>> "maketestcert.log"
  
  # create a PKCS#12 file with a server certificate
 -$OPENSSL pkcs12 -export -certpbe pbeWithSHA1And3-KeyTripleDES-CBC -in tmp/server_cert.pem -out tmp/server_cert.p12 -passout pass: 1>&2 2>> "maketestcert.log"
-+$OPENSSL pkcs12 -export -certpbe AES-256-CBC -keypbe AES-256-CBC -macalg sha256 -in tmp/server_cert.pem -out tmp/server_cert.p12 -passout pass:fipspasswordhere 1>&2 2>> "maketestcert.log"
++# OpenSSL before 3.2 encrypts with an 8-byte PBKDF2 salt, which FIPS v7 refuses
++$OPENSSL pkcs12 -export -certpbe NONE -keypbe NONE -nomac -in tmp/server_cert.pem -out tmp/server_cert.p12 -passout pass:fipspasswordhere 1>&2 2>> "maketestcert.log"
  
  # copy new files
  if [ -s tmp/stunnel.pem ] && [ -s tmp/CACert.pem ] && [ -s tmp/CACertCRL.pem ] && \
-@@ -113,3 +120,9 @@ rm -rf "tmp/"
+@@ -113,3 +121,9 @@ rm -rf "tmp/"
  
  # restore settings
  LD_LIBRARY_PATH=$TEMP_LD_LIBRARY_PATH
@@ -49,7 +50,7 @@ index 3c4f8b5..4f9a557 100755
 +  export WOLFPROV_FORCE_FAIL=1
 +fi
 diff --git a/tests/plugins/p01_client_cert.py b/tests/plugins/p01_client_cert.py
-index 2df2dab..4d17dcd 100644
+index 2df2dab01..4d17dcdb0 100644
 --- a/tests/plugins/p01_client_cert.py
 +++ b/tests/plugins/p01_client_cert.py
 @@ -19,53 +19,6 @@ class StunnelTest(StunnelAcceptConnect):
@@ -124,7 +125,7 @@ index 2df2dab..4d17dcd 100644
          stunnel = FailureCertTest(cfg, logger)
          await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p02_require_cert.py b/tests/plugins/p02_require_cert.py
-index f174b6d..613fa6b 100644
+index f174b6da9..613fa6bba 100644
 --- a/tests/plugins/p02_require_cert.py
 +++ b/tests/plugins/p02_require_cert.py
 @@ -56,55 +56,7 @@ class RequireCertTest(StunnelTest):
@@ -191,7 +192,7 @@ index f174b6d..613fa6b 100644
 -        stunnel = FailureRequireCertTest(cfg, logger)
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p03_verify_peer.py b/tests/plugins/p03_verify_peer.py
-index cedff93..aa723fe 100644
+index cedff935b..aa723fe80 100644
 --- a/tests/plugins/p03_verify_peer.py
 +++ b/tests/plugins/p03_verify_peer.py
 @@ -56,59 +56,7 @@ class VerifyPeer(StunnelTest):
@@ -262,7 +263,7 @@ index cedff93..aa723fe 100644
 -        stunnel = FailureVerifyPeer(cfg, logger)
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p04_verify_chain.py b/tests/plugins/p04_verify_chain.py
-index d6fb408..f3929c4 100644
+index d6fb4086a..f3929c4e5 100644
 --- a/tests/plugins/p04_verify_chain.py
 +++ b/tests/plugins/p04_verify_chain.py
 @@ -56,59 +56,7 @@ class VerifyChain(StunnelTest):
@@ -333,7 +334,7 @@ index d6fb408..f3929c4 100644
 -        stunnel = FailureVerifyChain(cfg, logger)
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p05_verify_crl.py b/tests/plugins/p05_verify_crl.py
-index b5a9eae..c363134 100644
+index b5a9eaec1..c3631344f 100644
 --- a/tests/plugins/p05_verify_crl.py
 +++ b/tests/plugins/p05_verify_crl.py
 @@ -58,62 +58,7 @@ class VerifyCRL(StunnelTest):
@@ -407,7 +408,7 @@ index b5a9eae..c363134 100644
 -        stunnel = FailureVerifyCRL(cfg, logger)
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p06_psk_secrets.py b/tests/plugins/p06_psk_secrets.py
-index 21871cc..00ea9f7 100644
+index 21871ccdd..00ea9f759 100644
 --- a/tests/plugins/p06_psk_secrets.py
 +++ b/tests/plugins/p06_psk_secrets.py
 @@ -56,6 +56,7 @@ class PSKSecrets(StunnelTest):
@@ -444,7 +445,7 @@ index 21871cc..00ea9f7 100644
      """
 diff --git a/tests/plugins/p07_p12cert.py b/tests/plugins/p07_p12cert.py
 deleted file mode 100644
-index 662aefc..0000000
+index 662aefc15..000000000
 --- a/tests/plugins/p07_p12cert.py
 +++ /dev/null
 @@ -1,81 +0,0 @@
@@ -531,7 +532,7 @@ index 662aefc..0000000
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p08_ipv6.py b/tests/plugins/p08_ipv6.py
 deleted file mode 100644
-index 2483a54..0000000
+index 2483a54ed..000000000
 --- a/tests/plugins/p08_ipv6.py
 +++ /dev/null
 @@ -1,98 +0,0 @@
@@ -634,7 +635,7 @@ index 2483a54..0000000
 -        stunnel = IPv6Test(cfg, logger)
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p09_bind.py b/tests/plugins/p09_bind.py
-index bf44b74..0bcf035 100644
+index bf44b7465..0bcf03575 100644
 --- a/tests/plugins/p09_bind.py
 +++ b/tests/plugins/p09_bind.py
 @@ -55,8 +55,11 @@ class BindingTest(StunnelTest):
@@ -651,7 +652,7 @@ index bf44b74..0bcf035 100644
      """
 diff --git a/tests/plugins/p10_fips.py b/tests/plugins/p10_fips.py
 deleted file mode 100644
-index 5d2bc56..0000000
+index 5d2bc5672..000000000
 --- a/tests/plugins/p10_fips.py
 +++ /dev/null
 @@ -1,108 +0,0 @@
@@ -765,7 +766,7 @@ index 5d2bc56..0000000
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p11_fips_cipher.py b/tests/plugins/p11_fips_cipher.py
 deleted file mode 100644
-index 0280a1d..0000000
+index 0280a1d7e..000000000
 --- a/tests/plugins/p11_fips_cipher.py
 +++ /dev/null
 @@ -1,216 +0,0 @@
@@ -987,7 +988,7 @@ index 0280a1d..0000000
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p12_sni.py b/tests/plugins/p12_sni.py
 deleted file mode 100644
-index 95c5a63..0000000
+index 95c5a6353..000000000
 --- a/tests/plugins/p12_sni.py
 +++ /dev/null
 @@ -1,196 +0,0 @@
@@ -1189,7 +1190,7 @@ index 95c5a63..0000000
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p13_resume.py b/tests/plugins/p13_resume.py
 deleted file mode 100644
-index 7645525..0000000
+index 764552535..000000000
 --- a/tests/plugins/p13_resume.py
 +++ /dev/null
 @@ -1,351 +0,0 @@
@@ -1546,7 +1547,7 @@ index 7645525..0000000
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p14_resume_ticket.py b/tests/plugins/p14_resume_ticket.py
 deleted file mode 100644
-index 22db91e..0000000
+index 22db91ed2..000000000
 --- a/tests/plugins/p14_resume_ticket.py
 +++ /dev/null
 @@ -1,213 +0,0 @@
@@ -1765,7 +1766,7 @@ index 22db91e..0000000
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p15_resume_secret.py b/tests/plugins/p15_resume_secret.py
 deleted file mode 100644
-index 85bd69b..0000000
+index 85bd69b83..000000000
 --- a/tests/plugins/p15_resume_secret.py
 +++ /dev/null
 @@ -1,145 +0,0 @@
@@ -1915,7 +1916,7 @@ index 85bd69b..0000000
 -        stunnel = ResumeTicketSecret(cfg, logger, path)
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p16_redirect.py b/tests/plugins/p16_redirect.py
-index dd29a19..6d7b852 100644
+index dd29a1947..6d7b8529a 100644
 --- a/tests/plugins/p16_redirect.py
 +++ b/tests/plugins/p16_redirect.py
 @@ -17,111 +17,6 @@ class StunnelTest(StunnelAcceptConnect):
@@ -2179,7 +2180,7 @@ index dd29a19..6d7b852 100644
          stunnel = NoRedirectCorrectChainCert(cfg, logger)
          await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p17_redirect_proxy.py b/tests/plugins/p17_redirect_proxy.py
-index 437d91d..fe9606e 100644
+index 437d91d2b..fe9606ebf 100644
 --- a/tests/plugins/p17_redirect_proxy.py
 +++ b/tests/plugins/p17_redirect_proxy.py
 @@ -17,115 +17,6 @@ class StunnelTest(StunnelAcceptConnect):
@@ -2320,7 +2321,7 @@ index 437d91d..fe9606e 100644
          await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p18_redirect_resume.py b/tests/plugins/p18_redirect_resume.py
 deleted file mode 100644
-index a0030c0..0000000
+index a0030c023..000000000
 --- a/tests/plugins/p18_redirect_resume.py
 +++ /dev/null
 @@ -1,273 +0,0 @@
@@ -2599,7 +2600,7 @@ index a0030c0..0000000
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p19_reload.py b/tests/plugins/p19_reload.py
 deleted file mode 100644
-index 413ae20..0000000
+index 413ae204c..000000000
 --- a/tests/plugins/p19_reload.py
 +++ /dev/null
 @@ -1,96 +0,0 @@
@@ -2701,7 +2702,7 @@ index 413ae20..0000000
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p20_failover.py b/tests/plugins/p20_failover.py
 deleted file mode 100644
-index 95f5a6a..0000000
+index 95f5a6ae5..000000000
 --- a/tests/plugins/p20_failover.py
 +++ /dev/null
 @@ -1,191 +0,0 @@
@@ -2898,7 +2899,7 @@ index 95f5a6a..0000000
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p21_include.py b/tests/plugins/p21_include.py
 deleted file mode 100644
-index 93321d8..0000000
+index 93321d878..000000000
 --- a/tests/plugins/p21_include.py
 +++ /dev/null
 @@ -1,115 +0,0 @@
@@ -3019,7 +3020,7 @@ index 93321d8..0000000
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p23_exec_conn.py b/tests/plugins/p23_exec_conn.py
 deleted file mode 100644
-index 5dea668..0000000
+index 5dea66846..000000000
 --- a/tests/plugins/p23_exec_conn.py
 +++ /dev/null
 @@ -1,84 +0,0 @@
@@ -3109,7 +3110,7 @@ index 5dea668..0000000
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p24_delay.py b/tests/plugins/p24_delay.py
 deleted file mode 100644
-index a66e833..0000000
+index a66e8330b..000000000
 --- a/tests/plugins/p24_delay.py
 +++ /dev/null
 @@ -1,211 +0,0 @@
@@ -3325,7 +3326,7 @@ index a66e833..0000000
 -        stunnel = RetryNoDelay(cfg, logger, path)
 -        await stunnel.test_stunnel(cfg)
 diff --git a/tests/plugins/p25_wrong_client.py b/tests/plugins/p25_wrong_client.py
-index 688c9a6..339d7cf 100644
+index 688c9a63b..339d7cf0f 100644
 --- a/tests/plugins/p25_wrong_client.py
 +++ b/tests/plugins/p25_wrong_client.py
 @@ -60,6 +60,7 @@ class WrongClientTest(StunnelTest):
@@ -3337,7 +3338,7 @@ index 688c9a6..339d7cf 100644
      ;connect = 127.0.0.1:{ports[0]}
      cert = {cfg.certdir}/client_cert.pem
 diff --git a/tests/plugins/p26_wrong_server.py b/tests/plugins/p26_wrong_server.py
-index d79ee33..030b3b0 100644
+index d79ee3381..030b3b03a 100644
 --- a/tests/plugins/p26_wrong_server.py
 +++ b/tests/plugins/p26_wrong_server.py
 @@ -58,6 +58,7 @@ class WrongServerTest(StunnelTest):

@@ -1,12 +1,13 @@
 diff --git a/hostapd/Makefile b/hostapd/Makefile
-index ca4439234..449c553b4 100644
+index ca4439234..c2fdf0bba 100644
 --- a/hostapd/Makefile
 +++ b/hostapd/Makefile
-@@ -729,6 +729,7 @@ endif
+@@ -729,6 +729,8 @@ endif
  
  ifeq ($(CONFIG_TLS), openssl)
  CFLAGS += -DCRYPTO_RSA_OAEP_SHA256
 +CFLAGS += -DCRYPTO_DRBG_RANDOM
++CFLAGS += -DCRYPTO_HKDF_EXTRACT_SALT
  CONFIG_CRYPTO=openssl
  ifdef TLS_FUNCS
  OBJS += ../src/crypto/tls_openssl.o
@@ -40,11 +41,101 @@ index fb3f776d2..74637e3e5 100644
  		wpabuf_free(key);
  		key = NULL;
  	}
+diff --git a/src/common/sae.c b/src/common/sae.c
+index a65da6134..29ce08d51 100644
+--- a/src/common/sae.c
++++ b/src/common/sae.c
+@@ -280,6 +280,11 @@ fail:
+ }
+ 
+ 
++static int hkdf_extract(size_t hash_len, const u8 *salt, size_t salt_len,
++			size_t num_elem, const u8 *addr[], const size_t len[],
++			u8 *prk);
++
++
+ static int sae_derive_pwe_ecc(struct sae_data *sae, const u8 *addr1,
+ 			      const u8 *addr2, const u8 *password,
+ 			      size_t password_len)
+@@ -360,8 +365,8 @@ static int sae_derive_pwe_ecc(struct sae_data *sae, const u8 *addr1,
+ 		wpa_printf(MSG_DEBUG, "SAE: counter = %03u", counter);
+ 		const_time_select_bin(found, stub_password, password,
+ 				      password_len, tmp_password);
+-		if (hmac_sha256_vector(addrs, sizeof(addrs), 2,
+-				       addr, len, pwd_seed) < 0)
++		if (hkdf_extract(SHA256_MAC_LEN, addrs, sizeof(addrs), 2,
++				 addr, len, pwd_seed) < 0)
+ 			break;
+ 
+ 		res = sae_test_pwd_seed_ecc(sae, pwd_seed,
+@@ -499,8 +504,8 @@ static int sae_derive_pwe_ffc(struct sae_data *sae, const u8 *addr1,
+ 		}
+ 
+ 		wpa_printf(MSG_DEBUG, "SAE: counter = %02u", counter);
+-		if (hmac_sha256_vector(addrs, sizeof(addrs), 2,
+-				       addr, len, pwd_seed) < 0)
++		if (hkdf_extract(SHA256_MAC_LEN, addrs, sizeof(addrs), 2,
++				 addr, len, pwd_seed) < 0)
+ 			break;
+ 		res = sae_test_pwd_seed_ffc(sae, pwd_seed, pwe);
+ 		/* res is -1 for fatal failure, 0 if a valid PWE was not found,
+@@ -536,6 +541,15 @@ static int hkdf_extract(size_t hash_len, const u8 *salt, size_t salt_len,
+ 			size_t num_elem, const u8 *addr[], const size_t len[],
+ 			u8 *prk)
+ {
++#ifdef CRYPTO_HKDF_EXTRACT_SALT
++	/* A FIPS module refuses an HMAC key under 112 bits, so a shorter salt
++	 * goes to HKDF-Extract, which takes it as a salt. */
++	if (salt_len < 14 &&
++	    crypto_hkdf_extract_vector(hash_len, salt, salt_len, num_elem,
++				       addr, len, prk) == 0)
++		return 0;
++#endif /* CRYPTO_HKDF_EXTRACT_SALT */
++
+ 	if (hash_len == 32)
+ 		return hmac_sha256_vector(salt, salt_len, num_elem, addr, len,
+ 					  prk);
+diff --git a/src/crypto/crypto.h b/src/crypto/crypto.h
+index 0ac8fc194..8bc6c8d6b 100644
+--- a/src/crypto/crypto.h
++++ b/src/crypto/crypto.h
+@@ -497,6 +497,23 @@ int rc4_skip(const u8 *key, size_t keylen, size_t skip,
+  */
+ int crypto_get_random(void *buf, size_t len);
+ 
++#ifdef CRYPTO_HKDF_EXTRACT_SALT
++/**
++ * crypto_hkdf_extract_vector - HKDF-Extract (RFC 5869) over a data vector
++ * @hash_len: Hash length in bytes (32, 48 or 64)
++ * @salt: Salt
++ * @salt_len: Length of the salt in bytes
++ * @num_elem: Number of elements in the input keying material
++ * @addr: Pointers to the elements
++ * @len: Lengths of the elements
++ * @prk: Buffer for the pseudorandom key (hash_len bytes)
++ * Returns: 0 on success, -1 on failure
++ */
++int crypto_hkdf_extract_vector(size_t hash_len, const u8 *salt,
++			       size_t salt_len, size_t num_elem,
++			       const u8 *addr[], const size_t *len, u8 *prk);
++#endif /* CRYPTO_HKDF_EXTRACT_SALT */
++
+ /**
+  * crypto_pkcs7_get_certificates - Extract X.509 certificates from PKCS#7 data
+  * @pkcs7: DER encoded PKCS#7 data
 diff --git a/src/crypto/crypto_openssl.c b/src/crypto/crypto_openssl.c
-index 2d8ff60aa..67df57540 100644
+index 2d8ff60aa..304be28b9 100644
 --- a/src/crypto/crypto_openssl.c
 +++ b/src/crypto/crypto_openssl.c
-@@ -190,13 +190,24 @@ static int EC_GROUP_get_curve(const EC_GROUP *group, BIGNUM *p, BIGNUM *a,
+@@ -25,6 +25,7 @@
+ #if OPENSSL_VERSION_NUMBER >= 0x30000000L
+ #include <openssl/provider.h>
+ #include <openssl/core_names.h>
++#include <openssl/kdf.h>
+ #include <openssl/param_build.h>
+ #include <openssl/encoder.h>
+ #include <openssl/decoder.h>
+@@ -190,13 +191,24 @@ static int EC_GROUP_get_curve(const EC_GROUP *group, BIGNUM *p, BIGNUM *a,
  static OSSL_PROVIDER *openssl_legacy_provider = NULL;
  #endif /* OpenSSL version >= 3.0 */
  
@@ -70,7 +161,7 @@ index 2d8ff60aa..67df57540 100644
  #endif /* OpenSSL version >= 3.0 */
  }
  
-@@ -742,7 +753,7 @@ int crypto_dh_init(u8 generator, const u8 *prime, size_t prime_len, u8 *privkey,
+@@ -742,7 +754,7 @@ int crypto_dh_init(u8 generator, const u8 *prime, size_t prime_len, u8 *privkey,
  {
  	size_t pubkey_len, pad;
  
@@ -79,6 +170,75 @@ index 2d8ff60aa..67df57540 100644
  		return -1;
  	if (os_memcmp(privkey, prime, prime_len) > 0) {
  		/* Make sure private value is smaller than prime */
+@@ -1776,6 +1788,68 @@ int hmac_sha512(const u8 *key, size_t key_len, const u8 *data,
+ #endif /* OpenSSL version >= 3.0 */
+ 
+ 
++#ifdef CRYPTO_HKDF_EXTRACT_SALT
++int crypto_hkdf_extract_vector(size_t hash_len, const u8 *salt,
++			       size_t salt_len, size_t num_elem,
++			       const u8 *addr[], const size_t *len, u8 *prk)
++{
++#if OPENSSL_VERSION_NUMBER >= 0x30000000L
++	EVP_KDF *kdf;
++	EVP_KDF_CTX *ctx = NULL;
++	OSSL_PARAM params[5];
++	int mode = EVP_KDF_HKDF_MODE_EXTRACT_ONLY;
++	char *digest;
++	u8 *ikm, *pos;
++	size_t i, ikm_len = 0;
++	int ret = -1;
++
++	if (hash_len == 32)
++		digest = "SHA256";
++	else if (hash_len == 48)
++		digest = "SHA384";
++	else if (hash_len == 64)
++		digest = "SHA512";
++	else
++		return -1;
++
++	for (i = 0; i < num_elem; i++)
++		ikm_len += len[i];
++	ikm = os_malloc(ikm_len + 1);
++	if (!ikm)
++		return -1;
++	pos = ikm;
++	for (i = 0; i < num_elem; i++) {
++		os_memcpy(pos, addr[i], len[i]);
++		pos += len[i];
++	}
++
++	params[0] = OSSL_PARAM_construct_utf8_string(OSSL_KDF_PARAM_DIGEST,
++						     digest, 0);
++	params[1] = OSSL_PARAM_construct_int(OSSL_KDF_PARAM_MODE, &mode);
++	params[2] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_KEY,
++						      ikm, ikm_len);
++	params[3] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT,
++						      (void *) salt, salt_len);
++	params[4] = OSSL_PARAM_construct_end();
++
++	kdf = EVP_KDF_fetch(NULL, "HKDF", NULL);
++	if (kdf)
++		ctx = EVP_KDF_CTX_new(kdf);
++	if (ctx && EVP_KDF_derive(ctx, prk, hash_len, params) == 1)
++		ret = 0;
++	else
++		ERR_clear_error();
++	EVP_KDF_CTX_free(ctx);
++	EVP_KDF_free(kdf);
++	bin_clear_free(ikm, ikm_len + 1);
++	return ret;
++#else /* OpenSSL version >= 3.0 */
++	return -1;
++#endif /* OpenSSL version >= 3.0 */
++}
++#endif /* CRYPTO_HKDF_EXTRACT_SALT */
++
++
+ int pbkdf2_sha1(const char *passphrase, const u8 *ssid, size_t ssid_len,
+ 		int iterations, u8 *buf, size_t buflen)
+ {
 diff --git a/src/crypto/random.c b/src/crypto/random.c
 index 548b60dba..715cea3fb 100644
 --- a/src/crypto/random.c
@@ -150,6 +310,30 @@ index d13e1c492..2c0460c7e 100644
  #define random_pool_ready() 1
  #define random_mark_pool_ready() do { } while (0)
  #else /* CONFIG_NO_RANDOM_POOL */
+diff --git a/tests/hwsim/auth_serv/as.conf b/tests/hwsim/auth_serv/as.conf
+index 805ad077e..f18bfe323 100644
+--- a/tests/hwsim/auth_serv/as.conf
++++ b/tests/hwsim/auth_serv/as.conf
+@@ -15,7 +15,6 @@ ocsp_stapling_response=LOGDIR/ocsp-server-cache.der
+ ocsp_stapling_response_multi=auth_serv/ocsp-multi-server-cache.der
+ server_id=server.w1.fi
+ eap_sim_db=unix:/tmp/hlr_auc_gw.sock
+-dh_file=auth_serv/dh.conf
+ pac_opaque_encr_key=000102030405060708090a0b0c0d0e0f
+ eap_fast_a_id=101112131415161718191a1b1c1d1e1f
+ eap_fast_a_id_info=test server
+diff --git a/tests/hwsim/auth_serv/as2.conf b/tests/hwsim/auth_serv/as2.conf
+index 963db7aea..60cec7e11 100644
+--- a/tests/hwsim/auth_serv/as2.conf
++++ b/tests/hwsim/auth_serv/as2.conf
+@@ -15,7 +15,6 @@ ocsp_stapling_response=LOGDIR/ocsp-server-cache.der
+ ocsp_stapling_response_multi=auth_serv/ocsp-multi-server-cache.der
+ server_id=server2.w1.fi
+ eap_sim_db=unix:/tmp/hlr_auc_gw.sock db=LOGDIR/hostapd.db
+-dh_file=auth_serv/dh.conf
+ pac_opaque_encr_key=000102030405060708090a0b0c0d0e0f
+ eap_fast_a_id=101112131415161718191a1b1c1d1e1f
+ eap_fast_a_id_info=test server2
 diff --git a/tests/hwsim/hostapd.py b/tests/hwsim/hostapd.py
 index ebb2e328a..1726f6e6d 100644
 --- a/tests/hwsim/hostapd.py
@@ -172,14 +356,16 @@ index ebb2e328a..1726f6e6d 100644
      params["wpa_key_mgmt"] = "WPA-EAP"
      params["rsn_pairwise"] = "CCMP"
 diff --git a/tests/hwsim/test_ap_ciphers.py b/tests/hwsim/test_ap_ciphers.py
-index 5ad3e0289..66fd6e48a 100644
+index 5ad3e0289..b07491d7c 100644
 --- a/tests/hwsim/test_ap_ciphers.py
 +++ b/tests/hwsim/test_ap_ciphers.py
-@@ -25,7 +25,7 @@ def check_cipher(dev, ap, cipher, group_cipher=None):
+@@ -24,8 +24,8 @@ def check_cipher(dev, ap, cipher, group_cipher=None):
+         raise HwsimSkip("Cipher %s not supported" % cipher)
      if group_cipher and group_cipher not in dev.get_capability("group"):
          raise HwsimSkip("Cipher %s not supported" % group_cipher)
-     params = {"ssid": "test-wpa2-psk",
+-    params = {"ssid": "test-wpa2-psk",
 -              "wpa_passphrase": "12345678",
++    params = {"ssid": "test-wpa2-psk-fips",
 +              "wpa_passphrase": "1234567890abcdef",
                "wpa": "2",
                "wpa_key_mgmt": "WPA-PSK",
@@ -189,7 +375,7 @@ index 5ad3e0289..66fd6e48a 100644
          group_cipher = cipher
      hapd = hostapd.add_ap(ap, params)
 -    dev.connect("test-wpa2-psk", psk="12345678",
-+    dev.connect("test-wpa2-psk", psk="1234567890abcdef",
++    dev.connect("test-wpa2-psk-fips", psk="1234567890abcdef",
                  pairwise=cipher, group=group_cipher, scan_freq="2412")
      hapd.wait_sta()
      hwsim_utils.test_connectivity(dev, hapd)
@@ -229,7 +415,7 @@ index 5ad3e0289..66fd6e48a 100644
  def test_ap_cipher_tkip_countermeasures_ap(dev, apdev):
      """WPA-PSK/TKIP countermeasures (detected by AP)"""
 diff --git a/tests/hwsim/test_ap_eap.py b/tests/hwsim/test_ap_eap.py
-index f8e75b5fb..62ede605f 100644
+index f8e75b5fb..e3a807b65 100644
 --- a/tests/hwsim/test_ap_eap.py
 +++ b/tests/hwsim/test_ap_eap.py
 @@ -1882,36 +1882,6 @@ def test_ap_wpa2_eap_ttls_mschap_incorrect_password(dev, apdev):
@@ -551,7 +737,7 @@ index f8e75b5fb..62ede605f 100644
                          phase1="fast_provisioning=2",
                          pac_file="blob://fast_pac_refresh",
                          scan_freq="2412", wait_connect=False)
-@@ -4272,7 +4200,7 @@ def test_ap_wpa2_eap_fast_prf_oom(dev, apdev):
+@@ -4272,27 +4200,31 @@ def test_ap_wpa2_eap_fast_prf_oom(dev, apdev):
      dev[0].request("DISCONNECT")
  
  def test_ap_wpa2_eap_fast_server_oom(dev, apdev):
@@ -560,7 +746,9 @@ index f8e75b5fb..62ede605f 100644
      check_eap_capa(dev[0], "FAST")
  
      params = int_eap_server_params()
-@@ -4282,17 +4210,22 @@ def test_ap_wpa2_eap_fast_server_oom(dev, apdev):
+-    params['dh_file'] = 'auth_serv/dh.conf'
+     params['pac_opaque_encr_key'] = '000102030405060708090a0b0c0d0e0f'
+     params['eap_fast_a_id'] = '1011'
      params['eap_fast_a_id_info'] = 'another test server'
      hapd = hostapd.add_ap(apdev[0], params)
  
@@ -589,7 +777,7 @@ index f8e75b5fb..62ede605f 100644
          dev[0].request("DISCONNECT")
  
      dev[0].select_network(id, freq="2412")
-@@ -4351,7 +4284,7 @@ def test_ap_wpa2_eap_fast_cipher_suites(dev, apdev):
+@@ -4351,7 +4283,7 @@ def test_ap_wpa2_eap_fast_cipher_suites(dev, apdev):
              raise Exception("Unexpected TLS cipher info (configured %s): %s" % (cipher, res))
  
  def test_ap_wpa2_eap_fast_prov(dev, apdev):
@@ -598,7 +786,7 @@ index f8e75b5fb..62ede605f 100644
      check_eap_capa(dev[0], "FAST")
      if "OK" not in dev[0].request("SET blob fast_pac_prov "):
          raise Exception("Could not set blob")
-@@ -4369,7 +4302,7 @@ def test_ap_wpa2_eap_fast_prov(dev, apdev):
+@@ -4369,7 +4301,7 @@ def test_ap_wpa2_eap_fast_prov(dev, apdev):
      id = dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
                          identity="user", anonymous_identity="FAST",
                          password="password",
@@ -607,7 +795,7 @@ index f8e75b5fb..62ede605f 100644
                          phase1="fast_provisioning=2",
                          pac_file="blob://fast_pac_prov",
                          scan_freq="2412", wait_connect=False)
-@@ -4432,48 +4365,6 @@ def test_ap_wpa2_eap_fast_prov(dev, apdev):
+@@ -4432,48 +4364,6 @@ def test_ap_wpa2_eap_fast_prov(dev, apdev):
      dev[0].request("DISCONNECT")
      dev[0].dump_monitor()
  
@@ -656,26 +844,40 @@ index f8e75b5fb..62ede605f 100644
  
  def test_ap_wpa2_eap_fast_eap_vendor(dev, apdev):
      """WPA2-Enterprise connection using EAP-FAST/EAP-vendor"""
+@@ -4512,8 +4402,7 @@ def int_eap_server_params():
+               "eap_server": "1", "eap_user_file": "auth_serv/eap_user.conf",
+               "ca_cert": "auth_serv/ca.pem",
+               "server_cert": "auth_serv/server.pem",
+-              "private_key": "auth_serv/server.key",
+-              "dh_file": "auth_serv/dh.conf"}
++              "private_key": "auth_serv/server.key"}
+     return params
+ 
+ def run_openssl(arg):
 diff --git a/tests/hwsim/test_ap_psk.py b/tests/hwsim/test_ap_psk.py
-index 96550930d..f0d5d1ee6 100644
+index 96550930d..a63e2cb5e 100644
 --- a/tests/hwsim/test_ap_psk.py
 +++ b/tests/hwsim/test_ap_psk.py
-@@ -38,8 +38,8 @@ def check_mib(dev, vals):
+@@ -37,9 +37,9 @@ def check_mib(dev, vals):
+ @remote_compatible
  def test_ap_wpa2_psk(dev, apdev):
      """WPA2-PSK AP with PSK instead of passphrase"""
-     ssid = "test-wpa2-psk"
+-    ssid = "test-wpa2-psk"
 -    passphrase = 'qwertyuiop'
 -    psk = '602e323e077bc63bd80307ef4745b754b0ae0a925c2638ecd13a794b9527b9e6'
++    ssid = "test-wpa2-psk-fips"
 +    passphrase = 'qwertyuiopasdfgh'
-+    psk = '545f631dc627e365015ae15850f60fbccb19f08faee13593e1e3b9aeedf88237'
++    psk = '5d8b781aa1d5dc2af370c6d90c6652810604a6012bfcbe92ba367ae0c5af9bf1'
      params = hostapd.wpa2_params(ssid=ssid)
      params['wpa_psk'] = psk
      hapd = hostapd.add_ap(apdev[0], params)
-@@ -215,7 +215,7 @@ def _test_ap_wpa2_psk_mem(dev, apdev):
+@@ -214,8 +214,8 @@ def _test_ap_wpa2_psk_mem(dev, apdev):
+ @remote_compatible
  def test_ap_wpa2_ptk_rekey(dev, apdev):
      """WPA2-PSK AP and PTK rekey enforced by station"""
-     ssid = "test-wpa2-psk"
+-    ssid = "test-wpa2-psk"
 -    passphrase = 'qwertyuiop'
++    ssid = "test-wpa2-psk-fips"
 +    passphrase = 'qwertyuiopasdfgh'
      params = hostapd.wpa2_params(ssid=ssid, passphrase=passphrase)
      hapd = hostapd.add_ap(apdev[0], params)
@@ -704,6 +906,26 @@ index 96550930d..f0d5d1ee6 100644
  @remote_compatible
  def test_ap_wpa_ptk_rekey_ap(dev, apdev):
      """WPA-PSK/TKIP AP and PTK rekey enforced by AP"""
+diff --git a/tests/hwsim/test_sae.py b/tests/hwsim/test_sae.py
+index 6f5751ffe..f48793758 100644
+--- a/tests/hwsim/test_sae.py
++++ b/tests/hwsim/test_sae.py
+@@ -1872,13 +1872,13 @@ def test_sae_password_id_ffc(dev, apdev):
+ def test_sae_password_id_only(dev, apdev):
+     """SAE and password identifier (exclusively)"""
+     check_sae_capab(dev[0])
+-    params = hostapd.wpa2_params(ssid="test-sae")
++    params = hostapd.wpa2_params(ssid="test-sae-password-id")
+     params['wpa_key_mgmt'] = 'SAE'
+     params['sae_password'] = 'secret|id=pw id'
+     hapd = hostapd.add_ap(apdev[0], params)
+ 
+     dev[0].request("SET sae_groups ")
+-    dev[0].connect("test-sae", sae_password="secret", sae_password_id="pw id",
++    dev[0].connect("test-sae-password-id", sae_password="secret", sae_password_id="pw id",
+                    key_mgmt="SAE", scan_freq="2412")
+ 
+ def test_sae_password_id_pwe_looping(dev, apdev):
 diff --git a/tests/hwsim/vm/inside.sh b/tests/hwsim/vm/inside.sh
 index 31dfb9d57..424b48b28 100755
 --- a/tests/hwsim/vm/inside.sh
@@ -718,14 +940,15 @@ index 31dfb9d57..424b48b28 100755
  	mkdir -p /var/run/dbus
  	touch /var/run/dbus/hwsim-test
 diff --git a/wpa_supplicant/Makefile b/wpa_supplicant/Makefile
-index 743c8acd6..0a5ded9c4 100644
+index 743c8acd6..f60cd42de 100644
 --- a/wpa_supplicant/Makefile
 +++ b/wpa_supplicant/Makefile
-@@ -1205,6 +1205,7 @@ endif
+@@ -1205,6 +1205,8 @@ endif
  
  ifeq ($(CONFIG_TLS), openssl)
  CFLAGS += -DCRYPTO_RSA_OAEP_SHA256
 +CFLAGS += -DCRYPTO_DRBG_RANDOM
++CFLAGS += -DCRYPTO_HKDF_EXTRACT_SALT
  ifdef TLS_FUNCS
  CFLAGS += -DEAP_TLS_OPENSSL
  OBJS += ../src/crypto/tls_openssl.o

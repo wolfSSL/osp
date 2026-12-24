@@ -983,11 +983,75 @@ index 20758a6926..b72a636b1f 100644
  local 10.53.0.1
  server 10.53.0.3 ${PORT}
  update add updated.example. 600 A 10.10.10.1
+diff --git a/tests/dns/Makefile.am b/tests/dns/Makefile.am
+index 7062c6018e..5a773ba527 100644
+--- a/tests/dns/Makefile.am
++++ b/tests/dns/Makefile.am
+@@ -98,10 +98,18 @@ dh_test_CPPFLAGS =		\
+ 	$(AM_CPPFLAGS)		\
+ 	$(OPENSSL_CFLAGS)
+ 
++dh_test_LDADD =			\
++	$(LDADD)		\
++	$(OPENSSL_LIBS)
++
+ dst_test_CPPFLAGS =		\
+ 	$(AM_CPPFLAGS)		\
+ 	$(OPENSSL_CFLAGS)
+ 
++dst_test_LDADD =		\
++	$(LDADD)		\
++	$(OPENSSL_LIBS)
++
+ rsa_test_CPPFLAGS =		\
+ 	$(AM_CPPFLAGS)		\
+ 	$(OPENSSL_CFLAGS)
 diff --git a/tests/dns/dh_test.c b/tests/dns/dh_test.c
-index 5f4edd9037..9f91ffad20 100644
+index 5f4edd9037..5efb03f3f4 100644
 --- a/tests/dns/dh_test.c
 +++ b/tests/dns/dh_test.c
-@@ -88,7 +88,9 @@ ISC_RUN_TEST_IMPL(dh_computesecret) {
+@@ -15,6 +15,7 @@
+ #include <sched.h> /* IWYU pragma: keep */
+ #include <setjmp.h>
+ #include <stdarg.h>
++#include <stdbool.h>
+ #include <stddef.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -26,6 +27,7 @@
+  * redefined malloc in cmocka.h.
+  */
+ #include <openssl/err.h>
++#include <openssl/evp.h>
+ 
+ #define UNIT_TESTING
+ #include <cmocka.h>
+@@ -40,6 +42,16 @@
+ 
+ #include <tests/dns.h>
+ 
++/* FIPS v7 has no DH, so the provider does not offer it. */
++static bool
++dh_supported(void) {
++	EVP_KEYMGMT *dh = EVP_KEYMGMT_fetch(NULL, "DH", NULL);
++	bool supported = (dh != NULL);
++
++	EVP_KEYMGMT_free(dh);
++	return (supported);
++}
++
+ static int
+ setup_test(void **state) {
+ 	isc_result_t result;
+@@ -84,11 +96,17 @@ ISC_RUN_TEST_IMPL(dh_computesecret) {
+ 	result = dst_key_fromfile(name, 18602, DST_ALG_DH,
+ 				  DST_TYPE_PUBLIC | DST_TYPE_KEY, TESTS_DIR,
+ 				  mctx, &key);
++	if (!dh_supported()) {
++		assert_int_not_equal(result, ISC_R_SUCCESS);
++		return;
++	}
+ 	assert_int_equal(result, ISC_R_SUCCESS);
  
  	isc_buffer_init(&buf, array, sizeof(array));
  	result = dst_key_computesecret(key, key, &buf);
@@ -999,10 +1063,49 @@ index 5f4edd9037..9f91ffad20 100644
  	assert_int_equal(result, DST_R_COMPUTESECRETFAILURE);
  
 diff --git a/tests/dns/dst_test.c b/tests/dns/dst_test.c
-index 283a7ba401..d0f4db5408 100644
+index 283a7ba401..132995f6de 100644
 --- a/tests/dns/dst_test.c
 +++ b/tests/dns/dst_test.c
-@@ -421,22 +421,6 @@ ISC_RUN_TEST_IMPL(cmp_test) {
+@@ -26,6 +26,7 @@
+  * redefined malloc in cmocka.h.
+  */
+ #include <openssl/err.h>
++#include <openssl/evp.h>
+ 
+ #define UNIT_TESTING
+ #include <cmocka.h>
+@@ -43,6 +44,16 @@
+ 
+ #include <tests/dns.h>
+ 
++/* FIPS v7 has no DH, so the provider does not offer it. */
++static bool
++dh_supported(void) {
++	EVP_KEYMGMT *dh = EVP_KEYMGMT_fetch(NULL, "DH", NULL);
++	bool supported = (dh != NULL);
++
++	EVP_KEYMGMT_free(dh);
++	return (supported);
++}
++
+ static int
+ setup_test(void **state) {
+ 	UNUSED(state);
+@@ -268,11 +279,11 @@ ISC_RUN_TEST_IMPL(sig_test) {
+ 		  TESTS_DIR "/testdata/dst/test1.ecdsa256sig", "test.", 49130,
+ 		  DST_ALG_ECDSA256, true },
+ 		{ TESTS_DIR "/testdata/dst/test1.data",
+-		  TESTS_DIR "/testdata/dst/test1.rsasha256sig", "test.", 11349,
++		  TESTS_DIR "/testdata/dst/test1.rsasha256sig", "test.", 30499,
+ 		  DST_ALG_RSASHA256, true },
+ 		{ /* wrong sig */
+ 		  TESTS_DIR "/testdata/dst/test1.data",
+-		  TESTS_DIR "/testdata/dst/test1.ecdsa256sig", "test.", 11349,
++		  TESTS_DIR "/testdata/dst/test1.ecdsa256sig", "test.", 30499,
+ 		  DST_ALG_RSASHA256, false },
+ 		{ /* wrong data */
+ 		  TESTS_DIR "/testdata/dst/test2.data",
+@@ -421,22 +432,6 @@ ISC_RUN_TEST_IMPL(cmp_test) {
  		{ "example.", 19786, "example2.", 16384, DST_ALG_ECDSA256,
  		  DST_TYPE_PUBLIC, false },
  
@@ -1025,11 +1128,113 @@ index 283a7ba401..d0f4db5408 100644
  		/* DH Keypair: self */
  		{ "example.", 65316, "example.", 65316, DST_ALG_DH,
  		  DST_TYPE_PUBLIC | DST_TYPE_PRIVATE | DST_TYPE_KEY, true },
+@@ -471,6 +466,9 @@ ISC_RUN_TEST_IMPL(cmp_test) {
+ 		if (!dst_algorithm_supported(testcases[i].alg)) {
+ 			continue;
+ 		}
++		if (testcases[i].alg == DST_ALG_DH && !dh_supported()) {
++			continue;
++		}
+ 
+ 		check_cmp(testcases[i].key1_name, testcases[i].key1_id,
+ 			  testcases[i].key2_name, testcases[i].key2_id,
+diff --git a/tests/dns/testdata/dst/Ktest.+008+11349.key b/tests/dns/testdata/dst/Ktest.+008+11349.key
+deleted file mode 100644
+index a1bd768ba8..0000000000
+--- a/tests/dns/testdata/dst/Ktest.+008+11349.key
++++ /dev/null
+@@ -1,5 +0,0 @@
+-; This is a zone-signing key, keyid 11349, for test.
+-; Created: 20181025090713 (Thu Oct 25 11:07:13 2018)
+-; Publish: 20181025090713 (Thu Oct 25 11:07:13 2018)
+-; Activate: 20181025090713 (Thu Oct 25 11:07:13 2018)
+-test. IN DNSKEY 256 3 8 AwEAAdqPwPScyURzeCUzEadKNYgQW50LPDV/ir9nWIbiSn2yMkymxiby BQH+Hk1neE9qa9X4XaEnKf5YZx7o14rRikmOb2lomtOkI9ovh1K/SvLO Zd1E3e61F29g1eCq52mMY3xAdEcBNqEq+6mgEwGmwl83+mAh5anxXNHa 2rcfdG+L
+diff --git a/tests/dns/testdata/dst/Ktest.+008+11349.private b/tests/dns/testdata/dst/Ktest.+008+11349.private
+deleted file mode 100644
+index 5dfef79e09..0000000000
+--- a/tests/dns/testdata/dst/Ktest.+008+11349.private
++++ /dev/null
+@@ -1,13 +0,0 @@
+-Private-key-format: v1.3
+-Algorithm: 8 (RSASHA256)
+-Modulus: 2o/A9JzJRHN4JTMRp0o1iBBbnQs8NX+Kv2dYhuJKfbIyTKbGJvIFAf4eTWd4T2pr1fhdoScp/lhnHujXitGKSY5vaWia06Qj2i+HUr9K8s5l3UTd7rUXb2DV4KrnaYxjfEB0RwE2oSr7qaATAabCXzf6YCHlqfFc0dratx90b4s=
+-PublicExponent: AQAB
+-PrivateExponent: a4qmX/YxlmvWpz8spYr/MhcSbQCVPKGoLKv2RFBeZODknRDGmW0mh6d5U47hBPqRWvRdZak2oX7wJqZdQGIAT25bC09rLNMctfxXKtzwSaXFjXZGHGv+bDHcqIltvIYmRbb0pK/LinFaLZqfpVe0WOfKuT9BT03BlwSZV8GKgZE=
+-Prime1: 8oZLQoVpIqsiQw7bX5pTm/O0gEUnEzNOVEoLGsfIl68Lz/1CBm9ypTp8QOB0B9IpnH8vOS+NJM1az1d0RhqKow==
+-Prime2: 5rSbE6duWIb90uICkAUJn4OztHX0fkd9GKNYdsHVReFBH2poXGojVGkW6i/IaYl4NEXXr5Z89dWtR+RNH2Z9+Q==
+-Exponent1: 2IcuCmYyR9Gi9Vv+YIzYuRQMw7j5+hqEhJzW7UIRxdtzIG9s03INWZet9/5tmc35eM/Uyam6ynDN8vCRz0VDIQ==
+-Exponent2: vKcdVKIKWrvwXXzRaaGk79rLnZsDFiwxQG96TIpOczkyfpUNx9xHDaRtx4zRTnPKZrxiFkRx5LkZXHt1EWNHSQ==
+-Coefficient: pb9dFRZA2IRXDCGCM1ikp+QCs72wNn3hgURZLRLmtcBbQcYhP/dcp80SpInviwJPNRcKrfxninqygEARzfHtqQ==
+-Created: 20181025090713
+-Publish: 20181025090713
+-Activate: 20181025090713
+diff --git a/tests/dns/testdata/dst/Ktest.+008+30499.key b/tests/dns/testdata/dst/Ktest.+008+30499.key
+new file mode 100644
+index 0000000000..2297c2f324
+--- /dev/null
++++ b/tests/dns/testdata/dst/Ktest.+008+30499.key
+@@ -0,0 +1,5 @@
++; This is a zone-signing key, keyid 30499, for test.
++; Created: 20261223000000 (Wed Dec 23 00:00:00 2026)
++; Publish: 20261223000000 (Wed Dec 23 00:00:00 2026)
++; Activate: 20261223000000 (Wed Dec 23 00:00:00 2026)
++test. IN DNSKEY 256 3 8 AwEAAbuoeBMDGvqAI2iAr/K9laP7iTLO/z56h268FtqgWjRCE/b95v00 SYDNike5c0GDtrrFCu2swwj7bGDvekv8ZbVizHvEpENpFNcAuIIlFXio 9ei8xCKRYzBuzHSVGUOvz5labSO5zCfXBxj1pm3C1BLHEJ5gH3/4escc GFpsyjkpPBlMalsoJjaCQH4DpNtCuFjvngN4Zgkdw6Bp8tgpLrg4OWGK 6SnYNFfqZSPf/QODqSFPe+Out80ir4QFgXGdMW91jnhNzN+GyQAT6XdY kFpWFRRdi05QDLYW6VdTQnkOzeGPeZPGNRXx3jHxFj56hpZMoLvbhFY+ poJ/6rq9IJs=
+diff --git a/tests/dns/testdata/dst/Ktest.+008+30499.private b/tests/dns/testdata/dst/Ktest.+008+30499.private
+new file mode 100644
+index 0000000000..9c00025e4f
+--- /dev/null
++++ b/tests/dns/testdata/dst/Ktest.+008+30499.private
+@@ -0,0 +1,13 @@
++Private-key-format: v1.3
++Algorithm: 8 (RSASHA256)
++Modulus: u6h4EwMa+oAjaICv8r2Vo/uJMs7/PnqHbrwW2qBaNEIT9v3m/TRJgM2KR7lzQYO2usUK7azDCPtsYO96S/xltWLMe8SkQ2kU1wC4giUVeKj16LzEIpFjMG7MdJUZQ6/PmVptI7nMJ9cHGPWmbcLUEscQnmAff/h6xxwYWmzKOSk8GUxqWygmNoJAfgOk20K4WO+eA3hmCR3DoGny2CkuuDg5YYrpKdg0V+plI9/9A4OpIU974663zSKvhAWBcZ0xb3WOeE3M34bJABPpd1iQWlYVFF2LTlAMthbpV1NCeQ7N4Y95k8Y1FfHeMfEWPnqGlkygu9uEVj6mgn/qur0gmw==
++PublicExponent: AQAB
++PrivateExponent: C4uR15mZT1AS3ZsNOCHx0uTmy/lwOqfPLUDlJw42foCSOd/lFi7hVstOdpsyPBWeaF83DOhUF3lgcZZKL+KXX1F0wyiV8o/EeHXS5C7j40iB2I/EgVvwfkpSydlidIecfhLSJCCKLulLxn1Wf+o8oesdWqEPTxA6fYV8+hM3XczQpPaHl7/TTbrpaGoL8g/anoEDSoxStGFm+g9N5RWu0gZS8T+B8YueokZ91AmxTyITJg8u549Z5q6PII9q+8LWfR3ZpOA5KVf0VI9yYKfMlEttrdzV5lAWAWlHiXMQM77dJLg7eitvnSNduaVzTqGI8dHLJu2iM3DZwLWbIQYyAQ==
++Prime1: 5l/j+V/V6tT+NM0fk0JJnUOPckYAg2lEcrA3lcVwTz7lmhLGqPtYjn7R9FuC6dr1IKFX68+EphlqjUOvztn7zoxJeYqe+x1krWOQlKVUTQDSSAeX8mt8HDththIxu4scTPN7g0eKg3uLQgRMBVp3dO/cqcPAXKsa7oaypneK1/8=
++Prime2: 0IgwyXjRh7oCk5tWleh6VRevS4OWiS7ThAUhmsNBxJJkl7c+9/zgJPc/CYLOg1wmxO+QpPvk5aLtmzI0dO4eMiDdbib2Dhpxfl9SIQEd1eImNyBr9iV+1vzI8xjGgGblPaekNB0QZ+p3MK95k63dACrVvorZjzgm8coQlBhyF2U=
++Exponent1: xZTYYbjgL1gd7gs/WX0wxcB79vYy2oIeQn8ALWP4vv6izVHtMGDhwtTiHUGfNhKkyieW0JhanFqQGDhFQJOUc8G+Ao/xak37WvpZtiNV+fUKZNyeZTvqZgxH8XAJV2AoFZd+B0oEcmAzP5uP18ePTKusBa3t/YyCvLCp6Dv+yOE=
++Exponent2: H7K0B8wPvZvuzFUugjcGcWzaPpZQCaZOjKDjDM1lb+X42H8IWVXdFIFo2Z9CmQEm+4SW7h1EHAv6Jj8pbiTL/j60qgvOFzK50cXXjCDJUjvAJ10MTCxC7ZcbTKiVc+swKYEUGr/YQJOJbqMdze79ywq31vDwRS757IMUpg5ZOWk=
++Coefficient: QhZ4OXjSVEiq3+L82p7DUfgygnCrSJUn80T6zyGh6ipaxZRGUChDNQ2Tcjw1m2RZk1fi2jUNFQwuSgOgxhY3jD5+cvOLvS9VSq4nXgkqVOaU8i7o9uoupgFugjs8r4g5pcQX/MzQoyoNyfKs3r7PF0YQ5Jo445uMG5Fbk7e8TrY=
++Created: 20261223000000
++Publish: 20261223000000
++Activate: 20261223000000
+diff --git a/tests/dns/testdata/dst/test1.rsasha256sig b/tests/dns/testdata/dst/test1.rsasha256sig
+index 36e0b0957b..74e0cce3b2 100644
+--- a/tests/dns/testdata/dst/test1.rsasha256sig
++++ b/tests/dns/testdata/dst/test1.rsasha256sig
+@@ -1 +1 @@
+-C5CC8AB9FB5C0B4F03650456C993A868EB674ACBF2A867E023DC00F17D240CEDCADB8714981B7B48CF6CF86722632610FF312063B5E6D20EF441B89F02BC6813A35F9C6F045D017DB75C8724DBAA0C55A0D4EA850339944C75890B4DD0382AFA3E30E1CAA7B190C1B1FB17B5DD2279C0DF1049911E64198B3376070A34F38F4B
++6C138E49EEF89ED9C22D8C7F6C88E18C527A679606B4100C06B26AD7B3D76D211EA9FB26C409AD8E02740B2BD98E9DBC100D1486A3DDEAB8952765A2D349784F656862AFD2E68A236AB0A94C0C397A768F087A1C790B6EE3EE6D983CEFAEB784FD9971BC3A17BC77C52A601A1B047803B85D539165A3EFA550D2B1B0ABC4D21DD1347E77F2A208078EB72933F82AEDAF27F90809E51564783939027F8F7E789A814072F2630D2A6492A4445B99E7F9994712A00E90061D1394A7626EE26C5A5CA3C179644EC612DE3F0759F9F5BE167A3078DA5D17072351BF7E463398437D946849A86F2C5A6EF478E63EEFBA571F0C656B386041896831AB7344843974EFFA
 diff --git a/tests/isc/hmac_test.c b/tests/isc/hmac_test.c
-index a1715b06d1..fba51d6d95 100644
+index a1715b06d1..882a9e291d 100644
 --- a/tests/isc/hmac_test.c
 +++ b/tests/isc/hmac_test.c
-@@ -129,16 +129,12 @@ ISC_RUN_TEST_IMPL(isc_hmac_init) {
+@@ -90,6 +90,8 @@ ISC_RUN_TEST_IMPL(isc_hmac_free) {
+ 	isc_hmac_free(NULL);	/* Test freeing NULL argument */
+ }
+ 
++#define TEST_KEY "0123456789abcdef", 16
++
+ static void
+ isc_hmac_test(isc_hmac_t *hmac_st, const void *key, size_t keylen,
+ 	      const isc_md_type_t *type, const char *buf, size_t buflen,
+@@ -97,8 +99,13 @@ isc_hmac_test(isc_hmac_t *hmac_st, const void *key, size_t keylen,
+ 	isc_result_t res;
+ 
+ 	assert_non_null(hmac_st);
+-	assert_int_equal(isc_hmac_init(hmac_st, key, keylen, type),
+-			 ISC_R_SUCCESS);
++	res = isc_hmac_init(hmac_st, key, keylen, type);
++	/* wolfCrypt FIPS refuses an HMAC key under 112 bits */
++	if (keylen < 14 && res == ISC_R_CRYPTOFAILURE) {
++		assert_int_equal(isc_hmac_reset(hmac_st), ISC_R_SUCCESS);
++		return;
++	}
++	assert_int_equal(res, ISC_R_SUCCESS);
+ 
+ 	for (size_t i = 0; i < repeats; i++) {
+ 		assert_int_equal(isc_hmac_update(hmac_st,
+@@ -129,34 +136,30 @@ ISC_RUN_TEST_IMPL(isc_hmac_init) {
  	isc_hmac_t *hmac_st = *state;
  	assert_non_null(hmac_st);
  
@@ -1046,9 +1251,48 @@ index a1715b06d1..fba51d6d95 100644
 -	assert_int_equal(isc_hmac_reset(hmac_st), ISC_R_SUCCESS);
 +	expect_assert_failure(isc_hmac_init(hmac_st, NULL, 0, ISC_MD_SHA256));
  
- 	assert_int_equal(isc_hmac_init(hmac_st, "", 0, ISC_MD_SHA1),
+-	assert_int_equal(isc_hmac_init(hmac_st, "", 0, ISC_MD_SHA1),
++	assert_int_equal(isc_hmac_init(hmac_st, TEST_KEY, ISC_MD_SHA1),
  			 ISC_R_SUCCESS);
-@@ -221,103 +217,6 @@ ISC_RUN_TEST_IMPL(isc_hmac_final) {
+ 	assert_int_equal(isc_hmac_reset(hmac_st), ISC_R_SUCCESS);
+ 
+-	assert_int_equal(isc_hmac_init(hmac_st, "", 0, ISC_MD_SHA224),
++	assert_int_equal(isc_hmac_init(hmac_st, TEST_KEY, ISC_MD_SHA224),
+ 			 ISC_R_SUCCESS);
+ 	assert_int_equal(isc_hmac_reset(hmac_st), ISC_R_SUCCESS);
+ 
+-	assert_int_equal(isc_hmac_init(hmac_st, "", 0, ISC_MD_SHA256),
++	assert_int_equal(isc_hmac_init(hmac_st, TEST_KEY, ISC_MD_SHA256),
+ 			 ISC_R_SUCCESS);
+ 	assert_int_equal(isc_hmac_reset(hmac_st), ISC_R_SUCCESS);
+ 
+-	assert_int_equal(isc_hmac_init(hmac_st, "", 0, ISC_MD_SHA384),
++	assert_int_equal(isc_hmac_init(hmac_st, TEST_KEY, ISC_MD_SHA384),
+ 			 ISC_R_SUCCESS);
+ 	assert_int_equal(isc_hmac_reset(hmac_st), ISC_R_SUCCESS);
+ 
+-	assert_int_equal(isc_hmac_init(hmac_st, "", 0, ISC_MD_SHA512),
++	assert_int_equal(isc_hmac_init(hmac_st, TEST_KEY, ISC_MD_SHA512),
+ 			 ISC_R_SUCCESS);
+ 	assert_int_equal(isc_hmac_reset(hmac_st), ISC_R_SUCCESS);
+ }
+@@ -182,7 +185,7 @@ ISC_RUN_TEST_IMPL(isc_hmac_reset) {
+ 
+ 	assert_non_null(hmac_st);
+ 
+-	assert_int_equal(isc_hmac_init(hmac_st, "", 0, ISC_MD_SHA512),
++	assert_int_equal(isc_hmac_init(hmac_st, TEST_KEY, ISC_MD_SHA512),
+ 			 ISC_R_SUCCESS);
+ 	assert_int_equal(
+ 		isc_hmac_update(hmac_st, (const unsigned char *)"a", 1),
+@@ -215,109 +218,12 @@ ISC_RUN_TEST_IMPL(isc_hmac_final) {
+ 	/* Fail when output buffer is empty */
+ 	expect_assert_failure(isc_hmac_final(hmac_st, NULL, &digestlen));
+ 
+-	assert_int_equal(isc_hmac_init(hmac_st, "", 0, ISC_MD_SHA512),
++	assert_int_equal(isc_hmac_init(hmac_st, TEST_KEY, ISC_MD_SHA512),
+ 			 ISC_R_SUCCESS);
+ 	/* Fail when the digest length pointer is empty */
  	expect_assert_failure(isc_hmac_final(hmac_st, digest, NULL));
  }
  
@@ -1152,7 +1396,7 @@ index a1715b06d1..fba51d6d95 100644
  ISC_RUN_TEST_IMPL(isc_hmac_sha1) {
  	isc_hmac_t *hmac_st = *state;
  
-@@ -913,7 +812,6 @@ ISC_TEST_ENTRY_CUSTOM(isc_hmac_init, _reset, _reset)
+@@ -913,7 +819,6 @@ ISC_TEST_ENTRY_CUSTOM(isc_hmac_init, _reset, _reset)
  
  ISC_TEST_ENTRY_CUSTOM(isc_hmac_reset, _reset, _reset)
  
