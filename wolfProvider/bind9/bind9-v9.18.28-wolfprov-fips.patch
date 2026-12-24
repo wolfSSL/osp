@@ -983,11 +983,75 @@ index 20758a6926..b72a636b1f 100644
  local 10.53.0.1
  server 10.53.0.3 ${PORT}
  update add updated.example. 600 A 10.10.10.1
+diff --git a/tests/dns/Makefile.am b/tests/dns/Makefile.am
+index 7062c6018e..5a773ba527 100644
+--- a/tests/dns/Makefile.am
++++ b/tests/dns/Makefile.am
+@@ -98,10 +98,18 @@ dh_test_CPPFLAGS =		\
+ 	$(AM_CPPFLAGS)		\
+ 	$(OPENSSL_CFLAGS)
+ 
++dh_test_LDADD =			\
++	$(LDADD)		\
++	$(OPENSSL_LIBS)
++
+ dst_test_CPPFLAGS =		\
+ 	$(AM_CPPFLAGS)		\
+ 	$(OPENSSL_CFLAGS)
+ 
++dst_test_LDADD =		\
++	$(LDADD)		\
++	$(OPENSSL_LIBS)
++
+ rsa_test_CPPFLAGS =		\
+ 	$(AM_CPPFLAGS)		\
+ 	$(OPENSSL_CFLAGS)
 diff --git a/tests/dns/dh_test.c b/tests/dns/dh_test.c
-index 5f4edd9037..9f91ffad20 100644
+index 5f4edd9037..5efb03f3f4 100644
 --- a/tests/dns/dh_test.c
 +++ b/tests/dns/dh_test.c
-@@ -88,7 +88,9 @@ ISC_RUN_TEST_IMPL(dh_computesecret) {
+@@ -15,6 +15,7 @@
+ #include <sched.h> /* IWYU pragma: keep */
+ #include <setjmp.h>
+ #include <stdarg.h>
++#include <stdbool.h>
+ #include <stddef.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -26,6 +27,7 @@
+  * redefined malloc in cmocka.h.
+  */
+ #include <openssl/err.h>
++#include <openssl/evp.h>
+ 
+ #define UNIT_TESTING
+ #include <cmocka.h>
+@@ -40,6 +42,16 @@
+ 
+ #include <tests/dns.h>
+ 
++/* FIPS v7 has no DH, so the provider does not offer it. */
++static bool
++dh_supported(void) {
++	EVP_KEYMGMT *dh = EVP_KEYMGMT_fetch(NULL, "DH", NULL);
++	bool supported = (dh != NULL);
++
++	EVP_KEYMGMT_free(dh);
++	return (supported);
++}
++
+ static int
+ setup_test(void **state) {
+ 	isc_result_t result;
+@@ -84,11 +96,17 @@ ISC_RUN_TEST_IMPL(dh_computesecret) {
+ 	result = dst_key_fromfile(name, 18602, DST_ALG_DH,
+ 				  DST_TYPE_PUBLIC | DST_TYPE_KEY, TESTS_DIR,
+ 				  mctx, &key);
++	if (!dh_supported()) {
++		assert_int_not_equal(result, ISC_R_SUCCESS);
++		return;
++	}
+ 	assert_int_equal(result, ISC_R_SUCCESS);
  
  	isc_buffer_init(&buf, array, sizeof(array));
  	result = dst_key_computesecret(key, key, &buf);
@@ -999,10 +1063,35 @@ index 5f4edd9037..9f91ffad20 100644
  	assert_int_equal(result, DST_R_COMPUTESECRETFAILURE);
  
 diff --git a/tests/dns/dst_test.c b/tests/dns/dst_test.c
-index 283a7ba401..b5bfbd88af 100644
+index 283a7ba401..132995f6de 100644
 --- a/tests/dns/dst_test.c
 +++ b/tests/dns/dst_test.c
-@@ -268,11 +268,11 @@ ISC_RUN_TEST_IMPL(sig_test) {
+@@ -26,6 +26,7 @@
+  * redefined malloc in cmocka.h.
+  */
+ #include <openssl/err.h>
++#include <openssl/evp.h>
+ 
+ #define UNIT_TESTING
+ #include <cmocka.h>
+@@ -43,6 +44,16 @@
+ 
+ #include <tests/dns.h>
+ 
++/* FIPS v7 has no DH, so the provider does not offer it. */
++static bool
++dh_supported(void) {
++	EVP_KEYMGMT *dh = EVP_KEYMGMT_fetch(NULL, "DH", NULL);
++	bool supported = (dh != NULL);
++
++	EVP_KEYMGMT_free(dh);
++	return (supported);
++}
++
+ static int
+ setup_test(void **state) {
+ 	UNUSED(state);
+@@ -268,11 +279,11 @@ ISC_RUN_TEST_IMPL(sig_test) {
  		  TESTS_DIR "/testdata/dst/test1.ecdsa256sig", "test.", 49130,
  		  DST_ALG_ECDSA256, true },
  		{ TESTS_DIR "/testdata/dst/test1.data",
@@ -1016,7 +1105,7 @@ index 283a7ba401..b5bfbd88af 100644
  		  DST_ALG_RSASHA256, false },
  		{ /* wrong data */
  		  TESTS_DIR "/testdata/dst/test2.data",
-@@ -421,22 +421,6 @@ ISC_RUN_TEST_IMPL(cmp_test) {
+@@ -421,22 +432,6 @@ ISC_RUN_TEST_IMPL(cmp_test) {
  		{ "example.", 19786, "example2.", 16384, DST_ALG_ECDSA256,
  		  DST_TYPE_PUBLIC, false },
  
@@ -1039,6 +1128,16 @@ index 283a7ba401..b5bfbd88af 100644
  		/* DH Keypair: self */
  		{ "example.", 65316, "example.", 65316, DST_ALG_DH,
  		  DST_TYPE_PUBLIC | DST_TYPE_PRIVATE | DST_TYPE_KEY, true },
+@@ -471,6 +466,9 @@ ISC_RUN_TEST_IMPL(cmp_test) {
+ 		if (!dst_algorithm_supported(testcases[i].alg)) {
+ 			continue;
+ 		}
++		if (testcases[i].alg == DST_ALG_DH && !dh_supported()) {
++			continue;
++		}
+ 
+ 		check_cmp(testcases[i].key1_name, testcases[i].key1_id,
+ 			  testcases[i].key2_name, testcases[i].key2_id,
 diff --git a/tests/dns/testdata/dst/Ktest.+008+11349.key b/tests/dns/testdata/dst/Ktest.+008+11349.key
 deleted file mode 100644
 index a1bd768ba8..0000000000

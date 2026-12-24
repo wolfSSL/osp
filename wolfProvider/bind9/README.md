@@ -16,3 +16,8 @@ The FIPS v7 module refuses RSA keys under 2048 bits, for signing and for
 verifying. `sig_test` in `tests/dns/dst_test.c` used a 1024-bit RSASHA256 key,
 so the FIPS patch replaces it with a 2048-bit test key
 (`Ktest.+008+30499`) and the matching signature over the same data.
+
+The FIPS v7 module has no DH, so wolfProvider does not offer it there. When
+the provider has no DH, `dh_test` checks that loading a DH key fails, and
+`cmp_test` skips its DH keys. Both still run in full with other wolfCrypt
+versions. TKEY in Diffie-Hellman mode does not work on FIPS v7.

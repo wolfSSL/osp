@@ -1,3 +1,16 @@
+diff --git a/sample/sample-config-files/loopback-server b/sample/sample-config-files/loopback-server
+index 58daeb5..1980218 100644
+--- a/sample/sample-config-files/loopback-server
++++ b/sample/sample-config-files/loopback-server
+@@ -17,7 +17,7 @@ dev null
+ verb 3
+ reneg-sec 10
+ tls-server
+-dh sample-keys/dh2048.pem
++dh none
+ ca sample-keys/ca.crt
+ key sample-keys/server.key
+ cert sample-keys/server.crt
 diff --git a/tests/Makefile.am b/tests/Makefile.am
 index 3efc112..6c38956 100644
 --- a/tests/Makefile.am

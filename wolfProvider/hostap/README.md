@@ -25,6 +25,11 @@ and:
   salt in HKDF-Extract and FIPS v5.2.4 does not, so on v5.2.4 SAE needs
   hash-to-element and an SSID of 14 or more characters;
 - gives `sae_password_id_only` a 20-character SSID for that reason;
+- takes `dh_file` out of the test RADIUS server configs (`auth_serv/as.conf`,
+  `auth_serv/as2.conf`) and `test_ap_eap.py`. The v7 module has no DH, and
+  hostapd does not start with a DH file it cannot load.
+  `ap_wpa2_eap_ttls_dh_params_server` and `ap_wpa2_eap_fast_cipher_suites`
+  test DH itself and pass on FIPS v5.2.4 only;
 - moves nine `ap_wpa2_eap_fast_*` tests (`pac_file`, `binary_pac`,
   `binary_pac_errors`, `text_pac_errors`, `pac_truncate`, `pac_refresh`,
   `pac_lifetime`, `server_oom`, `prov`) from MSCHAPv2 (MD4, DES) to GTC with

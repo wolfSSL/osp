@@ -310,6 +310,30 @@ index d13e1c492..2c0460c7e 100644
  #define random_pool_ready() 1
  #define random_mark_pool_ready() do { } while (0)
  #else /* CONFIG_NO_RANDOM_POOL */
+diff --git a/tests/hwsim/auth_serv/as.conf b/tests/hwsim/auth_serv/as.conf
+index 805ad077e..f18bfe323 100644
+--- a/tests/hwsim/auth_serv/as.conf
++++ b/tests/hwsim/auth_serv/as.conf
+@@ -15,7 +15,6 @@ ocsp_stapling_response=LOGDIR/ocsp-server-cache.der
+ ocsp_stapling_response_multi=auth_serv/ocsp-multi-server-cache.der
+ server_id=server.w1.fi
+ eap_sim_db=unix:/tmp/hlr_auc_gw.sock
+-dh_file=auth_serv/dh.conf
+ pac_opaque_encr_key=000102030405060708090a0b0c0d0e0f
+ eap_fast_a_id=101112131415161718191a1b1c1d1e1f
+ eap_fast_a_id_info=test server
+diff --git a/tests/hwsim/auth_serv/as2.conf b/tests/hwsim/auth_serv/as2.conf
+index 963db7aea..60cec7e11 100644
+--- a/tests/hwsim/auth_serv/as2.conf
++++ b/tests/hwsim/auth_serv/as2.conf
+@@ -15,7 +15,6 @@ ocsp_stapling_response=LOGDIR/ocsp-server-cache.der
+ ocsp_stapling_response_multi=auth_serv/ocsp-multi-server-cache.der
+ server_id=server2.w1.fi
+ eap_sim_db=unix:/tmp/hlr_auc_gw.sock db=LOGDIR/hostapd.db
+-dh_file=auth_serv/dh.conf
+ pac_opaque_encr_key=000102030405060708090a0b0c0d0e0f
+ eap_fast_a_id=101112131415161718191a1b1c1d1e1f
+ eap_fast_a_id_info=test server2
 diff --git a/tests/hwsim/hostapd.py b/tests/hwsim/hostapd.py
 index ebb2e328a..1726f6e6d 100644
 --- a/tests/hwsim/hostapd.py
@@ -391,7 +415,7 @@ index 5ad3e0289..b07491d7c 100644
  def test_ap_cipher_tkip_countermeasures_ap(dev, apdev):
      """WPA-PSK/TKIP countermeasures (detected by AP)"""
 diff --git a/tests/hwsim/test_ap_eap.py b/tests/hwsim/test_ap_eap.py
-index f8e75b5fb..62ede605f 100644
+index f8e75b5fb..e3a807b65 100644
 --- a/tests/hwsim/test_ap_eap.py
 +++ b/tests/hwsim/test_ap_eap.py
 @@ -1882,36 +1882,6 @@ def test_ap_wpa2_eap_ttls_mschap_incorrect_password(dev, apdev):
@@ -713,7 +737,7 @@ index f8e75b5fb..62ede605f 100644
                          phase1="fast_provisioning=2",
                          pac_file="blob://fast_pac_refresh",
                          scan_freq="2412", wait_connect=False)
-@@ -4272,7 +4200,7 @@ def test_ap_wpa2_eap_fast_prf_oom(dev, apdev):
+@@ -4272,27 +4200,31 @@ def test_ap_wpa2_eap_fast_prf_oom(dev, apdev):
      dev[0].request("DISCONNECT")
  
  def test_ap_wpa2_eap_fast_server_oom(dev, apdev):
@@ -722,7 +746,9 @@ index f8e75b5fb..62ede605f 100644
      check_eap_capa(dev[0], "FAST")
  
      params = int_eap_server_params()
-@@ -4282,17 +4210,22 @@ def test_ap_wpa2_eap_fast_server_oom(dev, apdev):
+-    params['dh_file'] = 'auth_serv/dh.conf'
+     params['pac_opaque_encr_key'] = '000102030405060708090a0b0c0d0e0f'
+     params['eap_fast_a_id'] = '1011'
      params['eap_fast_a_id_info'] = 'another test server'
      hapd = hostapd.add_ap(apdev[0], params)
  
@@ -751,7 +777,7 @@ index f8e75b5fb..62ede605f 100644
          dev[0].request("DISCONNECT")
  
      dev[0].select_network(id, freq="2412")
-@@ -4351,7 +4284,7 @@ def test_ap_wpa2_eap_fast_cipher_suites(dev, apdev):
+@@ -4351,7 +4283,7 @@ def test_ap_wpa2_eap_fast_cipher_suites(dev, apdev):
              raise Exception("Unexpected TLS cipher info (configured %s): %s" % (cipher, res))
  
  def test_ap_wpa2_eap_fast_prov(dev, apdev):
@@ -760,7 +786,7 @@ index f8e75b5fb..62ede605f 100644
      check_eap_capa(dev[0], "FAST")
      if "OK" not in dev[0].request("SET blob fast_pac_prov "):
          raise Exception("Could not set blob")
-@@ -4369,7 +4302,7 @@ def test_ap_wpa2_eap_fast_prov(dev, apdev):
+@@ -4369,7 +4301,7 @@ def test_ap_wpa2_eap_fast_prov(dev, apdev):
      id = dev[0].connect("test-wpa2-eap", key_mgmt="WPA-EAP", eap="FAST",
                          identity="user", anonymous_identity="FAST",
                          password="password",
@@ -769,7 +795,7 @@ index f8e75b5fb..62ede605f 100644
                          phase1="fast_provisioning=2",
                          pac_file="blob://fast_pac_prov",
                          scan_freq="2412", wait_connect=False)
-@@ -4432,48 +4365,6 @@ def test_ap_wpa2_eap_fast_prov(dev, apdev):
+@@ -4432,48 +4364,6 @@ def test_ap_wpa2_eap_fast_prov(dev, apdev):
      dev[0].request("DISCONNECT")
      dev[0].dump_monitor()
  
@@ -818,6 +844,16 @@ index f8e75b5fb..62ede605f 100644
  
  def test_ap_wpa2_eap_fast_eap_vendor(dev, apdev):
      """WPA2-Enterprise connection using EAP-FAST/EAP-vendor"""
+@@ -4512,8 +4402,7 @@ def int_eap_server_params():
+               "eap_server": "1", "eap_user_file": "auth_serv/eap_user.conf",
+               "ca_cert": "auth_serv/ca.pem",
+               "server_cert": "auth_serv/server.pem",
+-              "private_key": "auth_serv/server.key",
+-              "dh_file": "auth_serv/dh.conf"}
++              "private_key": "auth_serv/server.key"}
+     return params
+ 
+ def run_openssl(arg):
 diff --git a/tests/hwsim/test_ap_psk.py b/tests/hwsim/test_ap_psk.py
 index 96550930d..a63e2cb5e 100644
 --- a/tests/hwsim/test_ap_psk.py

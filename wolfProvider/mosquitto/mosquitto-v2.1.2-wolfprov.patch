@@ -1,0 +1,40 @@
+diff --git a/test/broker/08-tls-psk-bridge.psk b/test/broker/08-tls-psk-bridge.psk
+index a12d690..543fc9e 100644
+--- a/test/broker/08-tls-psk-bridge.psk
++++ b/test/broker/08-tls-psk-bridge.psk
+@@ -1 +1 @@
+-psk-test:deadbeef
++psk-test:deadbeefdeadbeefdeadbeefdeadbeef
+diff --git a/test/broker/08-tls-psk-bridge.py b/test/broker/08-tls-psk-bridge.py
+index fc4273a..54d2c3e 100755
+--- a/test/broker/08-tls-psk-bridge.py
++++ b/test/broker/08-tls-psk-bridge.py
+@@ -26,7 +26,7 @@ def write_config2(filename, port2, port3):
+         f.write("address localhost:%d\n" % (port2))
+         f.write("topic psk/test out\n")
+         f.write("bridge_identity psk-test\n")
+-        f.write("bridge_psk deadbeef\n")
++        f.write("bridge_psk deadbeefdeadbeefdeadbeefdeadbeef\n")
+ 
+ (port1, port2, port3) = mosq_test.get_port(3)
+ conf_file1 = "08-tls-psk-bridge.conf"
+diff --git a/test/broker/08-tls-psk-pub.psk b/test/broker/08-tls-psk-pub.psk
+index 6e98667..917d944 100644
+--- a/test/broker/08-tls-psk-pub.psk
++++ b/test/broker/08-tls-psk-pub.psk
+@@ -1 +1 @@
+-psk-id:deadbeef
++psk-id:deadbeefdeadbeefdeadbeefdeadbeef
+diff --git a/test/broker/c/08-tls-psk-pub.c b/test/broker/c/08-tls-psk-pub.c
+index 896ce8d..89106a7 100644
+--- a/test/broker/c/08-tls-psk-pub.c
++++ b/test/broker/c/08-tls-psk-pub.c
+@@ -64,7 +64,7 @@ int main(int argc, char *argv[])
+ 
+ 	mosq = mosquitto_new("08-tls-psk-pub", true, NULL);
+ 	mosquitto_tls_opts_set(mosq, 1, "tlsv1", NULL);
+-	rc = mosquitto_tls_psk_set(mosq, "deadbeef", "psk-id", NULL);
++	rc = mosquitto_tls_psk_set(mosq, "deadbeefdeadbeefdeadbeefdeadbeef", "psk-id", NULL);
+ 	if(rc){
+ 		mosquitto_destroy(mosq);
+ 		return rc;
